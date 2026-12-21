@@ -1,0 +1,191 @@
+{
+  "验收-选择撤退": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "expected": [
+          "撤退"
+        ],
+        "roi": [
+          200,
+          80,
+          900,
+          620
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1000,
+    "next": [
+      "验收-确认撤退",
+      "验收-关闭撤退结果"
+    ],
+    "timeout": 30000,
+    "on_error": []
+  },
+  "验收-确认撤退": {
+    "doc": "仅在已点击正式战败撤退按钮后调用，确认前景正文明确询问是否撤退或中断任务，并匹配右侧决定。复用剧情奖励-前景白字过滤，排除消费确认弹窗背后透出的暗色撤退按钮；2026-10-30留存国服灵脉石消费确认框为必须拒绝的负样本。决定模板复用失败2_不回主界面，不能仅凭按钮点击。2026-11-13国服幕间真实撤退确认的决定文字框在y334起，原y350 ROI会切掉模板上沿；向上扩展40px，保留原下沿和前景正文门控，兼容旧消费确认负例及合成问题正例。",
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          {
+            "sub_name": "cn/主线灵脉石续关/主线-撤退确认/OCR1",
+            "recognition": {
+              "type": "OCR",
+              "param": {
+                "roi": [
+                  250,
+                  210,
+                  800,
+                  165
+                ],
+                "expected": [
+                  "(?:是否|确定|确认).*撤退|撤退.*(?:吗|[？?])|是否.*(?:中断|中止|放弃).*任务"
+                ],
+                "threshold": 0.85,
+                "color_filter": "剧情奖励-前景白字过滤"
+              }
+            }
+          },
+          {
+            "recognition": {
+              "type": "TemplateMatch",
+              "param": {
+                "template": "battle/撤退决定.png",
+                "roi": [
+                  700,
+                  310,
+                  350,
+                  260
+                ],
+                "threshold": 0.8
+              }
+            }
+          }
+        ],
+        "box_index": 1
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1500,
+    "next": [
+      "验收-确认返回列表"
+    ],
+    "on_error": [],
+    "timeout": 30000
+  },
+  "验收-确认返回列表": {
+    "recognition": {
+      "type": "Or",
+      "param": {
+        "any_of": [
+          "主线-地图菜单",
+          "主线-列表后退",
+          "进本-选择助战"
+        ]
+      }
+    },
+    "timeout": 60000,
+    "next": [],
+    "on_error": []
+  },
+  "验收-关闭撤退结果": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "expected": [
+          "关闭"
+        ],
+        "roi": [
+          300,
+          300,
+          700,
+          350
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1000,
+    "next": [
+      "验收-确认返回列表"
+    ],
+    "timeout": 30000,
+    "on_error": []
+  },
+  "验收-战斗菜单识别": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": "acceptance/battle-menu.png",
+        "roi": [
+          1100,
+          130,
+          180,
+          160
+        ],
+        "threshold": 0.85
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1180,
+          200,
+          5,
+          5
+        ]
+      }
+    },
+    "post_delay": 1200,
+    "next": [
+      "验收-选择撤退"
+    ],
+    "timeout": 90000,
+    "on_error": []
+  },
+  "验收-点击战斗菜单": {
+    "next": [
+      "[JumpBack]验收-选卡返回",
+      "验收-战斗菜单识别"
+    ],
+    "timeout": 90000,
+    "on_error": []
+  },
+  "验收-选卡返回": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "roi": [
+          1135,
+          656,
+          128,
+          51
+        ],
+        "template": "battle/scene_command_selection.png",
+        "green_mask": true
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1180,
+          675,
+          20,
+          12
+        ]
+      }
+    },
+    "post_delay": 1000,
+    "next": [],
+    "on_error": []
+  }
+}
