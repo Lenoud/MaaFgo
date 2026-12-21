@@ -7,7 +7,7 @@ from maa.agent.agent_server import AgentServer
 from maa.custom_recognition import CustomRecognition
 
 
-def badge_candidates(image):
+def badge_candidates(image, excluded_regions=()):
     height, width = image.shape[:2]
     unit = width / 1280
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
@@ -23,6 +23,9 @@ def badge_candidates(image):
             continue
         # 常驻礼物数、任务数、头像和菜单不属于地图点。
         if (cx < 610 * unit and cy > 500 * unit) or (cx > 1075 * unit and cy > 580 * unit):
+            continue
+        if any(left <= cx / unit < right and top <= cy / unit < bottom
+               for left, top, right, bottom in excluded_regions):
             continue
         if cv2.contourArea(contour) / (w * h) < .62:
             continue
@@ -46,7 +49,7 @@ class FreeQuestBadge(CustomRecognition):
     def analyze(self, context, argv):
         params = json.loads(argv.custom_recognition_param or "{}")
         local = context.clone()
-        for x, y, w, h in badge_candidates(argv.image):
+        for x, y, w, h in badge_candidates(argv.image, params.get("excluded_regions", ())):
             if context.tasker.stopping:
                 return None
             inset = float(params.get("digit_inset_ratio", .15))
