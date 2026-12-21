@@ -101,6 +101,15 @@
             "全局-体力不足"
         ]
     },
+    "全局-吃体力按优先级": {
+        "doc": "按赤铜、青铜、白银、黄金顺序通过 OCR 选择第一种存在的果实；不会选择圣晶石。",
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "replenish_ap_priority"
+            }
+        }
+    },
     "全局-吃体力选择石头": {
         "recognition": {
             "type": "TemplateMatch",

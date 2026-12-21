@@ -48,6 +48,7 @@ import interlude_recognition
 import interlude_action
 import free_quest_recognition
 import free_quest_action
+import ap_action
 
 
 def main():
