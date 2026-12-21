@@ -27,6 +27,7 @@ from maa.tasker import TaskerEventSink
 
 import mfaalog
 from battle.core.decider import RuleDecider
+from battle.core.enums import CardColor
 from battle.core.princess_double_koyan import apply_profile as apply_princess_profile
 from battle.core.advanced_strategy import (ADVANCED_STRATEGY_FIELD,
                                           advanced_strategy_to_param,
@@ -173,8 +174,245 @@ class AutoBattleAction(CustomAction):
                 sessions.invalidate(root, token, "chaldea_plan_failed")
             return CustomAction.RunResult(success=False)
         roster_servant_ids = _merge_rosters(initial_formation, chaldea_roster)
+        if param.get("story_encounter") == "ido-princess-npc":
+            front = tuple(roster_servant_ids[:3])
+            if front.count('604200') == 1 and front.count('2300500') == 1:
+                fox, princess = front.index('604200')+1, front.index('2300500')+1
+                npc = next(slot for slot in (1,2,3) if slot not in (fox,princess))
+                def sk(slot,index,target=None):
+                    value={'servant_slot':slot,'skill_index':index}
+                    if target:value['target_ally']=target
+                    return value
+                plan = _parse_plan({'plan':{'turns':[
+                    {'servant_skills':[sk(fox,2,princess),sk(fox,3,princess),sk(princess,1),sk(princess,2),sk(princess,3),sk(npc,1),sk(npc,2)],'np_order':[princess,npc]},
+                    {'servant_skills':[sk(fox,1,princess)],'np_order':[princess,npc]},
+                    {'servant_skills':[sk(npc,3)],'np_order':[princess,npc]},
+                ]}})
+                native=replace(battle_policy.card.native_strategy,enabled=True,preferred_servant_ids=('2300500','1100300'),servant_priority_weight=100)
+                battle_policy=replace(battle_policy,card=replace(battle_policy.card,native_strategy=native))
+                mfaalog.info('[限定助战公主] 单光狐的二三技能给公主，保留限定NPC；按实际编队绑定方案')
         decider = RuleDecider(battle_policy, plan=plan)
         runtime_class = AutoBattleRuntime
+        if param.get("story_encounter") in ("ido-oath-defense", "ido-oath-defense-revived"):
+            from battle.strategies.ido_oath import OathDefenseDecider
+            from battle.runtime.ido_oath import OathDefenseRuntime
+            decider = OathDefenseDecider(battle_policy)
+            decider.revived = param.get("story_encounter") == "ido-oath-defense-revived"
+            runtime_class = OathDefenseRuntime
+            profile = replace(profile, max_turns=80)
+        if param.get("story_encounter") == "ido-oath":
+            from battle.runtime.ido_britomart import IdoNitocrisRuntime
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("1101500", "1100300", "1100900"),
+                             servant_priority_weight=100)
+            battle_policy = replace(battle_policy,
+                card=replace(battle_policy.card, np_first=False, native_strategy=native),
+                skill=replace(battle_policy.skill, auto_servant_skills=False))
+            profile = replace(profile, max_turns=80)
+            decider = RuleDecider(battle_policy)
+            decider._pick_enemy_target = lambda state, turn_index: None
+            runtime_class = IdoNitocrisRuntime
+            mfaalog.info("[奏章二誓言] 不用技能、宝具，不主动击杀杂兵；普通卡锁定尼托，触发守约延时及回血")
+        if param.get("story_encounter") == "ido-nitocris":
+            from battle.strategies.ido_britomart import IdoBritomartDecider
+            from battle.runtime.ido_britomart import IdoNitocrisRuntime
+            decider = IdoBritomartDecider(battle_policy, boss_seen=True)
+            decider.external_target = True
+            runtime_class = IdoNitocrisRuntime
+            mfaalog.info("[奏章二尼托] 通过敌人名字锁定尼托，集中黑贞输出，避免误清杂兵缩短即死倒计时")
+        if param.get("story_encounter") == "ido-kagekiyo":
+            from battle.strategies.ido_britomart import IdoBritomartDecider
+            decider = IdoBritomartDecider(battle_policy, focus_id="1101000", boss_seen=True)
+            mfaalog.info("[奏章二景清] 优先景清宝具和同人三卡，利用Extra解除大地加护")
+        if param.get("story_encounter") == "dubai-terminal":
+            from battle.strategies.ido_britomart import DubaiTerminalDecider
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("2300700",), servant_priority_weight=25,
+                             brave_chain_weight=20,
+                             color_weights=((CardColor.ARTS, 18), (CardColor.BUSTER, 6), (CardColor.QUICK, 2)))
+            battle_policy = replace(battle_policy, card=replace(battle_policy.card, native_strategy=native))
+            decider = DubaiTerminalDecider(battle_policy)
+            mfaalog.info("[奏章三游星终端] 优先岸波白野的蓝卡回充，保留解除肃正防御的宝具")
+        if param.get("story_encounter") in ("dubai-karna", "dubai-bb-break", "dubai-bb-ciel"):
+            from battle.runtime.ido_britomart import DubaiBreakRuntime
+            encounter = param["story_encounter"]
+            if encounter != "dubai-karna":
+                runtime_class = DubaiBreakRuntime
+            focus = {"dubai-karna": "300400", "dubai-bb-break": "2501600", "dubai-bb-ciel": "2300900"}[encounter]
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=(focus,), servant_priority_weight=45,
+                             brave_chain_weight=30,
+                             np_colors_by_servant_id=((focus, CardColor.BUSTER),))
+            battle_policy = replace(battle_policy, card=replace(battle_policy.card, native_strategy=native))
+            decider = RuleDecider(battle_policy)
+        if param.get("story_encounter") == "dubai-tenoch":
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("900200", "900800", "2300600"),
+                             servant_priority_weight=30, brave_chain_weight=25)
+            battle_policy = replace(battle_policy, card=replace(battle_policy.card, native_strategy=native))
+            decider = RuleDecider(battle_policy)
+        if param.get("story_encounter") == "dubai-kiara16":
+            from battle.strategies.ido_britomart import DubaiKiaraDecider
+            decider = DubaiKiaraDecider(battle_policy)
+            mfaalog.info("[奏章三杀生院] 前三回合回充，变身后由天草先解除无敌")
+        if param.get("story_encounter") in ("dubai-kiara-arts", "dubai-bb-arts"):
+            from battle.runtime.ido_britomart import DubaiKiaraRuntime
+            from battle.strategies.ido_britomart import DubaiKiaraArtsDecider
+            battle_policy = replace(battle_policy, skill=replace(battle_policy.skill, use_master_skills=True))
+            bb_dubai = param["story_encounter"] == "dubai-bb-arts"
+            decider = DubaiKiaraArtsDecider(battle_policy, bb_dubai=bb_dubai)
+            runtime_class = DubaiKiaraRuntime
+            if bb_dubai:
+                mfaalog.info("[奏章三 BB 迪拜] 阿斯特赖亚主攻，术呆优先提供对肃正防御")
+            else:
+                mfaalog.info("[奏章三月悲魔性菩萨] BB先解强化，阿斯特赖亚主攻，术呆应对敌方宝具")
+        if param.get("story_encounter") == "dubai-moon-halo":
+            from battle.runtime.ido_britomart import DubaiMoonHaloRuntime
+            from battle.strategies.ido_britomart import DubaiMoonHaloDecider
+            battle_policy = replace(battle_policy, skill=replace(battle_policy.skill, use_master_skills=True))
+            decider = DubaiMoonHaloDecider(battle_policy)
+            runtime_class = DubaiMoonHaloRuntime
+            profile = replace(profile, max_turns=80)
+            mfaalog.info("[奏章三月之晕] 希耶尔优先打同人三卡，术呆负责全队防护")
+        if param.get("story_encounter") == "dubai-eresh":
+            from battle.strategies.ido_britomart import DubaiEreshDecider
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("1100300",), servant_priority_weight=32,
+                             brave_chain_weight=34,
+                             color_weights=((CardColor.ARTS, 14), (CardColor.BUSTER, 12), (CardColor.QUICK, 2)),
+                             np_colors_by_servant_id=(("1100300", CardColor.BUSTER),))
+            battle_policy = replace(battle_policy, card=replace(battle_policy.card, native_strategy=native))
+            decider = DubaiEreshDecider(battle_policy)
+            mfaalog.info("[奏章三兽艾蕾] 前三回合回充，第四回合集中增益给黑贞")
+        if param.get("story_encounter") in ("dubai-earth", "dubai-earth-atlas", "dubai-earth-plugsuit"):
+            from battle.runtime.ido_britomart import DubaiEarthRuntime
+            from battle.strategies.ido_britomart import DubaiEarthDecider
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("2300900", "900800"), servant_priority_weight=30,
+                             np_colors_by_servant_id=(("2300900", CardColor.BUSTER), ("900800", CardColor.ARTS)))
+            battle_policy = replace(battle_policy, card=replace(battle_policy.card, native_strategy=native))
+            use_atlas = param["story_encounter"] == "dubai-earth-atlas"
+            use_plugsuit = param["story_encounter"] == "dubai-earth-plugsuit"
+            if use_atlas or use_plugsuit:
+                battle_policy = replace(battle_policy, skill=replace(battle_policy.skill, use_master_skills=True))
+            decider = DubaiEarthDecider(battle_policy, use_atlas=use_atlas, use_plugsuit=use_plugsuit)
+            runtime_class = DubaiEarthRuntime
+            mfaalog.info("[奏章三地球陨落] 希耶尔主攻，梅林的无敌留到第三回合")
+        if param.get("story_encounter") == "dubai-dark-koyan":
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("305500", "1000100", "900200"),
+                             servant_priority_weight=27, brave_chain_weight=32,
+                             color_weights=((CardColor.ARTS, 11), (CardColor.BUSTER, 8), (CardColor.QUICK, 4)))
+            battle_policy = replace(battle_policy, card=replace(battle_policy.card, native_strategy=native))
+            decider = RuleDecider(battle_policy)
+            mfaalog.info("[奏章三暗狐] 优先有职阶优势的尼基季奇，补齐剧情助战身份")
+        if param.get("story_encounter") == "dubai-percival":
+            from battle.strategies.ido_britomart import DubaiPercivalDecider
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("704300", "1000100", "704000"),
+                             servant_priority_weight=27, brave_chain_weight=45,
+                             color_weights=((CardColor.ARTS, 9), (CardColor.BUSTER, 8), (CardColor.QUICK, 4)))
+            battle_policy = replace(battle_policy, card=replace(battle_policy.card, native_strategy=native),
+                                    skill=replace(battle_policy.skill, use_master_skills=True))
+            decider = DubaiPercivalDecider(battle_policy)
+        if param.get("story_encounter") == "dubai-factory":
+            from battle.strategies.ido_britomart import DubaiFactoryDecider
+            if roster_servant_ids[:3] != ("403400", "800100", "704300"):
+                mfaalog.error("[奏章三机械工厂] 前排与方案不符，保留现场")
+                return CustomAction.RunResult(success=False)
+            battle_policy = replace(battle_policy, skill=replace(battle_policy.skill, use_master_skills=True))
+            decider = DubaiFactoryDecider(battle_policy)
+        if param.get("story_encounter") == "dubai-siege":
+            from battle.strategies.ido_britomart import DubaiSiegeDecider
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("304800", "800100"), servant_priority_weight=34,
+                             color_weights=((CardColor.ARTS, 12), (CardColor.BUSTER, 6), (CardColor.QUICK, 3)))
+            battle_policy = replace(battle_policy, card=replace(battle_policy.card, native_strategy=native),
+                                    skill=replace(battle_policy.skill, use_master_skills=True))
+            decider = DubaiSiegeDecider(battle_policy)
+            mfaalog.info("[奏章三持久战] 优先回充，首轮敌方充能前保留防护")
+        if param.get("story_encounter") == "dubai-astolfo":
+            from battle.strategies.ido_britomart import DubaiAstolfoDecider
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("203800",), servant_priority_weight=65,
+                             brave_chain_weight=25, mighty_chain_weight=2,
+                             color_weights=((CardColor.BUSTER, 10), (CardColor.ARTS, 5), (CardColor.QUICK, 2)))
+            battle_policy = replace(battle_policy, card=replace(battle_policy.card, native_strategy=native),
+                                    skill=replace(battle_policy.skill, use_master_skills=True))
+            decider = DubaiAstolfoDecider(battle_policy)
+            mfaalog.info("[奏章三阿斯托尔福] 优先俄里翁红卡并使用御主增益")
+        if param.get("story_encounter") == "ido-two-dantes":
+            if roster_servant_ids[:2] != ("1101700", "1100200"):
+                mfaalog.error("[奏章二最终使徒] 未确认两位岩窟王，保留现场")
+                return CustomAction.RunResult(success=False)
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("1101700", "1100200"), servant_priority_weight=35,
+                             brave_chain_weight=24,
+                             np_colors_by_servant_id=(("1101700", CardColor.QUICK), ("1100200", CardColor.QUICK)))
+            battle_policy = replace(battle_policy, card=replace(battle_policy.card, native_strategy=native))
+            decider = RuleDecider(battle_policy)
+            mfaalog.info("[奏章二最终使徒] 优先两位岩窟王宝具和面卡")
+        if param.get("story_encounter") == "ido-final-apostle":
+            from battle.strategies.ido_britomart import IdoFinalApostleDecider
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("1100300", "1100900"), servant_priority_weight=28,
+                             brave_chain_weight=26,
+                             color_weights=((CardColor.ARTS, 12), (CardColor.BUSTER, 7), (CardColor.QUICK, 2)))
+            battle_policy = replace(battle_policy, card=replace(battle_policy.card, native_strategy=native))
+            decider = IdoFinalApostleDecider(battle_policy)
+            mfaalog.info("[奏章二最终使徒] 黑贞主攻，梅林保留无敌，优先蓝卡回充")
+        if param.get("story_encounter") == "ido-monte-cristo":
+            from battle.strategies.ido_britomart import IdoMonteCristoDecider
+            native = replace(battle_policy.card.native_strategy, enabled=True,
+                             preferred_servant_ids=("2300900", "704700", "2300500"), servant_priority_weight=24,
+                             np_colors_by_servant_id=(("2300900", CardColor.BUSTER),))
+            battle_policy = replace(battle_policy,
+                                    card=replace(battle_policy.card, native_strategy=native),
+                                    skill=replace(battle_policy.skill, use_master_skills=True))
+            decider = IdoMonteCristoDecider(battle_policy)
+            mfaalog.info("[奏章二基督山] 御主技能优先清除复仇之业火")
+        if param.get("story_encounter") == "ido-count-marie":
+            if roster_servant_ids[0] != "1101300":
+                mfaalog.error("[奏章二伯爵] 未确认首发玛丽，保留现场")
+                return CustomAction.RunResult(success=False)
+            card = battle_policy.card
+            native = replace(card.native_strategy, enabled=True,
+                             preferred_servant_ids=("1101300",), servant_priority_weight=30,
+                             color_weights=((CardColor.ARTS, 9), (CardColor.BUSTER, 4), (CardColor.QUICK, 2)),
+                             np_colors_by_servant_id=(("1101300", CardColor.ARTS),))
+            battle_policy = replace(battle_policy, card=replace(card, native_strategy=native))
+            decider = RuleDecider(battle_policy)
+            mfaalog.info("[奏章二伯爵] 优先有必中的玛丽宝具和面卡")
+        if param.get("story_encounter") == "ido-npc-wings":
+            from battle.strategies.ido_britomart import IdoNpcWingsDecider
+            from battle.runtime.ido_britomart import IdoNpcWingsRuntime
+            if tuple(roster_servant_ids[:3]) != IdoNpcWingsDecider.roster:
+                mfaalog.error("[奏章二雷之翼] 固定助战与方案不符，保留现场")
+                return CustomAction.RunResult(success=False)
+            decider = IdoNpcWingsDecider(battle_policy)
+            runtime_class = IdoNpcWingsRuntime
+            mfaalog.info("[奏章二雷之翼] 固定三人助战，萨列里和耀星哈桑负责首面，平景清留宝具")
+        if param.get("story_encounter") == "ido-twin-wings":
+            from battle.strategies.ido_britomart import IdoTwinWingsDecider
+            if set(roster_servant_ids[:3]) != {"500800", "1100900", "1100300"}:
+                mfaalog.error("[奏章二雷之翼] 前排与方案不符，保留现场")
+                return CustomAction.RunResult(success=False)
+            decider = IdoTwinWingsDecider(battle_policy)
+            mfaalog.info("[奏章二雷之翼] 太空伊什塔尔开场清场，黑贞留宝具，第三回合集中输出")
+        if param.get("story_encounter") == "ido-cagliostro-arts":
+            from battle.strategies.ido_britomart import IdoCagliostroArtsDecider
+            if set(roster_servant_ids[:3]) != {"500800", "1100900", "504500"}:
+                mfaalog.error("[奏章二卡利奥斯特罗] 前排与方案不符，保留现场")
+                return CustomAction.RunResult(success=False)
+            decider = IdoCagliostroArtsDecider(battle_policy)
+            mfaalog.info("[奏章二卡利奥斯特罗] 太空伊什塔尔配梅林、术呆，优先卡利奥斯特罗")
+        if param.get("story_encounter") == "ido-cagliostro":
+            from battle.strategies.ido_britomart import IdoCagliostroDecider
+            if "1100300" not in roster_servant_ids[:3]:
+                mfaalog.error("[奏章二卡利奥斯特罗] 未确认黑贞在前排，保留现场")
+                return CustomAction.RunResult(success=False)
+            decider = IdoCagliostroDecider(battle_policy, boss_seen=True)
+            mfaalog.info("[奏章二卡利奥斯特罗] 优先击破左侧卡利奥斯特罗，黑贞承担单体输出")
         if param.get("story_encounter") == "ido-britomart":
             from battle.strategies.ido_britomart import IdoBritomartDecider
             from battle.runtime.ido_britomart import IdoBritomartRuntime
@@ -221,10 +459,11 @@ class AutoBattleAction(CustomAction):
                 preset_active=preset_active,
                 trial_mode=trial_config is not None,
             )
-        except Exception:
+        except Exception as exc:
             if token and sessions.valid(root, token):
                 sessions.invalidate(root, token, "battle_runtime_exception")
-            raise
+            mfaalog.error(f"[auto_battle] 战斗运行异常，保留现场停止：{exc}")
+            return CustomAction.RunResult(success=False)
         if not result.ok and token and sessions.valid(root, token):
             sessions.invalidate(root, token, "battle_runtime_failed")
         mfaalog.info(f"[auto_battle] end ok={result.ok} reason={result.reason} turns={result.turns}")

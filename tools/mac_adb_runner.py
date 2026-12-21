@@ -49,9 +49,11 @@ def story_overrides(limit, princess=False):
             "进本流程": {"next": support_next("助战action")},
             "助战action": {"attach": {
                 "servant": "604200", "class_name": "暗杀者", "class_all": "def",
-                "level": 90, "skill_active_1": "10", "skill_active_2": "10",
+                "level": 0, "skill_active_1": "10", "skill_active_2": "10",
                 "skill_active_3": "10", "fallback_after_refresh": False,
-                "礼装状态": "满破", "普通助战-礼装-满破": "0_空.png", "np_level": 1,
+                "礼装状态": "满破", "普通助战-礼装-满破": "0_空.png", "np_level": 0,
+                "search_all_support_slots": True, "max_swipes_before_refresh": 48,
+                "allow_npc_only_support": True,
                 "skill_passive_1": "0", "skill_passive_2": "0",
                 "skill_passive_3": "0", "skill_passive_4": "0", "skill_passive_5": "0",
             }, "action": {"param": {"custom_action_param": {"support_type": "normal"}}}},
@@ -123,15 +125,29 @@ def run(args):
         })
         if args.first_battle_profile:
             normal_next = overrides.get("进本流程", {}).get("next", support_next("进本-选择助战"))
+            normal_support = copy.deepcopy(overrides.get("助战action"))
             avenger = story_overrides(args.quest_limit, True)
             avenger["助战action"]["attach"].update({
                 "servant": "1100300", "class_name": "复仇者", "level": 100,
                 "np_level": 3, "普通助战-礼装-满破": "黑之圣杯.png",
                 "search_all_support_slots": True, "max_swipes_before_refresh": 48,
             })
+            if args.first_battle_profile == "ido-kagekiyo":
+                avenger["助战action"]["attach"].update({
+                    "servant": "1101000", "level": 90, "np_level": 3,
+                    "skill_active_1": "8", "skill_active_2": "8", "skill_active_3": "8",
+                    "普通助战-礼装-满破": "0_空.png",
+                })
+            if args.first_battle_profile == "ido-oath":
+                avenger["助战action"]["attach"].update({
+                    "level": 0, "np_level": 0, "skill_active_1": "0",
+                    "skill_active_2": "0", "skill_active_3": "0",
+                    "普通助战-礼装-满破": "0_空.png",
+                })
             overrides = deep_merge(overrides, {
                 "主线-配置": {"attach": {"first_battle_profile": args.first_battle_profile,
-                                         "normal_support_next": normal_next}},
+                                         "normal_support_next": normal_next,
+                                         "normal_support_node": normal_support}},
                 "进本流程": avenger["进本流程"], "助战action": avenger["助战action"],
             })
         if args.overrides:
@@ -144,6 +160,8 @@ def run(args):
             json.dumps(overrides, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"开始 MaaFgo 流程：{args.entry}；上限 {args.quest_limit} 关", flush=True)
         job = tasker.post_task(args.entry, overrides)
+        if not job.job_id:
+            raise RuntimeError(f"MaaFramework 未能启动入口 {args.entry}，请检查 pipeline 引用及覆盖配置")
         try:
             while not job.done:
                 time.sleep(0.2)
@@ -181,7 +199,7 @@ def main():
     parser.add_argument("--princess-double-koyan", action="store_true",
                         help="普通关查找满技能光狐，实际双杀公主前排才启用三回合方案")
     parser.add_argument("--entry", default="自动推主线调度", help="MaaFgo pipeline 入口")
-    parser.add_argument("--first-battle-profile", choices=("ido-britomart",),
+    parser.add_argument("--first-battle-profile", choices=("ido-britomart", "ido-kagekiyo", "ido-nitocris", "ido-oath", "ido-oath-defense", "ido-oath-defense-revived", "ido-cagliostro"),
                         help="首场战斗使用指定关卡攻略，目前仅奏章Ⅱ第六节进行度3")
     parser.add_argument("--overrides", type=Path, help="额外 pipeline JSON 覆盖文件")
     parser.add_argument("--resume-roster", type=lambda value: [item.strip() or None for item in value.split(",")],

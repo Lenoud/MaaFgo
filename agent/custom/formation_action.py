@@ -3054,3 +3054,56 @@ class CaptureInitialFormation(CustomAction):
                 f"[初始编队] 采集失败，已清除旧快照；本次战斗按通用策略继续: {exc}"
             )
             return CustomAction.RunResult(success=True)
+
+
+@AgentServer.custom_action("replace_local_party_slot")
+class ReplaceLocalPartySlot(AutoFormationFromChaldea):
+    """仅替换显式指定的自有槽位，保留剧情固定与好友支援。"""
+    def run(self, context, argv):
+        try:
+            self.context = context
+            self.controller = context.tasker.controller
+            self.direct_formation_mode = False
+            self.auto_equip = False
+            self.list_view_prepared = False
+            self.equip_list_view_prepared = False
+            self._last_servant_selection_error = None
+            self.controller.post_screencap().wait()
+            self._init_paths()
+            self._init_scale()
+            params = json.loads(argv.custom_action_param) if isinstance(argv.custom_action_param, str) else argv.custom_action_param
+            slot, servant_id = int(params['slot']), int(params['servant_id'])
+            if not 1 <= slot <= 6 or servant_id <= 0:
+                raise ValueError('槽位或从者ID无效')
+            self.expected = [dict(kind='KEEP', svt_id=None, slot=i) for i in range(6)]
+            self.expected[slot - 1] = dict(kind='LOCAL', svt_id=servant_id, slot=slot-1)
+            equip_id = params.get('equip_id')
+            if equip_id is not None:
+                equip_id = int(equip_id)
+                self.auto_equip = True
+                self._load_equip_database()
+                self.expected[slot - 1]['equip_id'] = equip_id
+            self._prepare_target_templates()
+            if equip_id is not None and equip_id not in self.equip_list_templates:
+                raise ValueError('指定礼装缺少识别资源')
+            if not self._in_formation_edit():
+                if not self._run_pipeline('自动编队-打开配置'):
+                    raise ValueError('未进入队伍编辑页')
+            current = self._detect_slots_stable()
+            if current is None or current[slot-1]['kind'] == 'SUPPORT':
+                raise ValueError('指定槽位为支援或无法确认，保留现场')
+            ok = self._replace_local_servants()
+            if ok and equip_id is not None:
+                equip = self._get_equip_info(equip_id)
+                matched, _ = self._equip_matches_slot_stable(slot - 1, equip_id)
+                if not matched:
+                    status = self._select_equip_for_slot(slot - 1, equip, False)
+                    if status == 'selected':
+                        matched, _ = self._wait_for_equip_replace_verify(slot - 1, equip_id)
+                ok = bool(matched)
+                mfaalog.info(f'[局部编队] 槽位{slot}礼装 {equip["name"]} 匹配={ok}')
+            mfaalog.info(f'[局部编队] 槽位{slot}替换{servant_id} success={ok}')
+            return CustomAction.RunResult(success=ok)
+        except Exception as exc:
+            mfaalog.error(f'[局部编队] {exc}')
+            return CustomAction.RunResult(success=False)

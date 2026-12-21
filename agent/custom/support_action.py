@@ -41,6 +41,7 @@ import sys
 import time
 from functools import lru_cache
 
+import cv2
 import numpy as np
 
 from maa.agent.agent_server import AgentServer
@@ -1121,25 +1122,66 @@ class SupportAction(CustomAction):
 
             # 不要求英灵时沿用游戏当前页签；指定英灵时才按职介筛选设置切换。
             tab = _support_class_tab(attach, class_name, class_all)
+            verify_tab = attach.get("verify_class_tab") is True
+            def verify_selected_tab():
+                x, y = tab
+                # 只看菱形的下半部，避开其他职阶按钮旁的相性箭头。
+                consecutive = 0
+                for attempt in range(10):
+                    if context.tasker.stopping:
+                        return False
+                    frame = self._shot_base(controller)
+                    if frame is not None:
+                        patch = cv2.cvtColor(frame[y+11:y+31, x-24:x+24], cv2.COLOR_BGR2HSV)
+                        blue = cv2.inRange(patch, (91, 136, 141), (126, 255, 255))
+                        if cv2.countNonZero(blue) >= 70:
+                            consecutive += 1
+                            if consecutive == 2:
+                                return True
+                            time.sleep(1)
+                            continue
+                    consecutive = 0
+                    if attempt > 0:
+                        self._tap(controller, x, y)
+                    time.sleep(1)
+                mfaalog.error(f"[SupportAction] 未确认助战职阶已切换：{class_name}")
+                return False
+
             if skip_servant:
                 mfaalog.info("[SupportAction] 不要求英灵，保留当前职介页签")
             if tab is not None:
-                for _ in range(3):
-                    self._tap(controller, tab[0], tab[1])
-                    time.sleep(0.5)
+                if verify_tab:
+                    if not verify_selected_tab():
+                        return CustomAction.RunResult(success=False)
+                else:
+                    for _ in range(3):
+                        self._tap(controller, tab[0], tab[1])
+                        time.sleep(0.5)
                 if attach.get("search_all_support_slots") is True:
                     mfaalog.info(f"[SupportAction] 点击 MIX 跨全部助战栏查找指定英灵: {class_name} @ {tab}")
                 else:
                     mfaalog.info(f"[SupportAction] 点击职介筛选: {class_name} @ {tab}")
 
             # 识别一次: 截图->YOLO检测->逐个框判定; 命中点击条目并返回 True(未命中 False)
+            saw_friend_entry = False
+            saw_npc_entry = False
             def try_match():
+                nonlocal saw_friend_entry, saw_npc_entry
                 if context.tasker.stopping:
                     return False
                 img = self._shot_base(controller)
                 if img is None:
                     mfaalog.error("[SupportAction] 截图失败")
                     return False
+                if attach.get('allow_npc_only_support') is True:
+                    friend = context.run_recognition('助战选择-确认按钮锚点', img)
+                    saw_friend_entry = saw_friend_entry or bool(friend and friend.hit)
+                    node='助战-限定NPC证据'
+                    npc=context.run_recognition(node,img,pipeline_override={node:{
+                        'recognition':{'type':'TemplateMatch','param':{
+                            'roi':[1020,165,195,545],'template':'support/助战NPC.png',
+                            'green_mask':True,'threshold':0.8,'order_by':'Vertical'}}}})
+                    saw_npc_entry = saw_npc_entry or bool(npc and npc.hit)
                 boxes = detector.detect(img)
                 mfaalog.diagnostic(f"[SupportAction] 检测到 {len(boxes)} 个助战条目")
                 if not boxes:
@@ -1227,6 +1269,8 @@ class SupportAction(CustomAction):
             mfaalog.info("[SupportAction] 首次识别无匹配, 进入滑动/刷新循环")
             swipe_count = 0
             refresh_count = 0
+            previous_list = None
+            unchanged_swipes = 0
             while True:
                 # 监听停止信号: MXU 点停止后立即中断查找流程
                 if context.tasker.stopping:
@@ -1238,8 +1282,33 @@ class SupportAction(CustomAction):
                 mfaalog.info(f"[SupportAction] 第 {swipe_count} 次滑动, 重新识别")
                 if try_match():
                     return CustomAction.RunResult(success=True)
-                if swipe_count >= max_swipes_before_refresh:
+                # 固定列表内容连续两次不随滑动变化时提前刷新；忽略标题与滚动条动画。
+                frame = self._shot_base(controller)
+                if frame is not None:
+                    sample = frame[180:680:4, 40:1210:4].astype(np.int16)
+                    same = (previous_list is not None and previous_list.shape == sample.shape
+                            and float(np.mean(np.abs(sample - previous_list))) < 1.5)
+                    unchanged_swipes = unchanged_swipes + 1 if same else 0
+                    previous_list = sample
+                if swipe_count >= max_swipes_before_refresh or unchanged_swipes >= 2:
+                    if (attach.get('allow_npc_only_support') is True
+                            and saw_npc_entry and not saw_friend_entry):
+                        node='助战-选择限定NPC'
+                        detail=context.run_task(node,pipeline_override={node:{
+                            'recognition':{'type':'TemplateMatch','param':{
+                                'roi':[1020,165,195,545],'template':'support/助战NPC.png',
+                                'green_mask':True,'threshold':0.8,'order_by':'Vertical'}},
+                            'action':{'type':'Click'},'post_delay':1500,'next':[],
+                            'timeout':3000,'on_error':[]}})
+                        if detail and detail.status.succeeded:
+                            self._record_selected_support(root,token,None)
+                            mfaalog.info('[SupportAction] 已遍历无好友按钮且发现NPC条目，选择本关限定NPC')
+                            return CustomAction.RunResult(success=True)
+                    if unchanged_swipes >= 2:
+                        mfaalog.info("[SupportAction] 连续滑动后列表内容不变，提前刷新，不再反复空滑")
                     swipe_count = 0
+                    unchanged_swipes = 0
+                    previous_list = None
                     if fallback_enabled and refresh_count >= FALLBACK_REFRESH_LIMIT:
                         return self._select_fallback(context, controller, root, token)
                     mfaalog.info(f"[SupportAction] 连续{max_swipes_before_refresh}次滑动未匹配, 执行{REFRESH_TASK}")
@@ -1256,6 +1325,8 @@ class SupportAction(CustomAction):
                             return CustomAction.RunResult(success=False)
                         time.sleep(0.5)
                     mfaalog.info("[SupportAction] 刷新完成, 继续检测")
+                    if verify_tab and tab is not None and not verify_selected_tab():
+                        return CustomAction.RunResult(success=False)
                     if try_match():
                         return CustomAction.RunResult(success=True)
         except Exception as e:

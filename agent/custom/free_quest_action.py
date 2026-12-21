@@ -1,5 +1,6 @@
 """Free Quest 独立调度；只复用通用助战、单场战斗和结算，不处理主线限制。"""
 import html
+import re
 import time
 
 import cv2
@@ -36,12 +37,14 @@ class FreeQuestRunner:
         self.limit = int(config.get("battle_limit", 999))
         self.timeout = int(config.get("transition_timeout", 120))
         self.mode = config.get("battle_mode", "native")
+        self.use_verified_copper = config.get("use_verified_copper") is True
         self.horizontal_repeat = int(config.get("map_horizontal_repeat", 2))
         if not 1 <= self.limit <= 999 or not 10 <= self.timeout <= 600 or self.mode not in ("native", "bbc"):
             raise ValueError("Free 本参数无效")
         if not 1 <= self.horizontal_repeat <= 4:
             raise ValueError("Free 本地图横向步数无效")
         self.battles = self.completed = 0
+        self._reco_cache = {}
         self.pending_clear = False
         self.current_title = None
 
@@ -51,6 +54,9 @@ class FreeQuestRunner:
 
     def interrupt(self, image, *, entering=False, forming=False):
         if entering and self.reco("全局-战前吃体力", image):
+            if self.use_verified_copper:
+                self.replenish_copper()
+                return True
             if next_names(self.ctx.get_node_data("全局-战前吃体力") or {}) == ["全局-体力不足"]:
                 raise StoryStopped("AP 不足，当前设置不补充体力")
             self.task("全局-战前吃体力")
@@ -63,6 +69,43 @@ class FreeQuestRunner:
                 self.pause()
                 return True
         return False
+
+    def replenish_copper(self):
+        """分别确认列表选项、确认页的名称和用量，仅点击赤铜果实。"""
+        def read(name, image, roi, expected, threshold=0.85):
+            result = self.ctx.run_recognition(name, image, pipeline_override={name: {
+                "recognition": {"type": "OCR", "param": {
+                    "roi": roi, "expected": [expected], "threshold": threshold,
+                }},
+            }})
+            return result if result and result.hit else None
+
+        click = "Free-确认果实文字后点击"
+        override = {click: {"action": {"type": "Click"}}}
+        self.action("全局-吃体力选择铜")
+        self.pause(1)
+        choice = read("Free-赤铜果实选项", self.frame(), [445, 425, 190, 128], r"^赤铜果实$")
+        if not choice:
+            raise StoryStopped("未确认赤铜果实选项，保留行动力回复画面")
+        self.action(click, choice, override)
+        self.pause(1)
+        image = self.frame()
+        item = read("Free-赤铜果实确认名称", image, [448, 116, 190, 55], r"^赤铜果实$")
+        count = read("Free-赤铜果实确认用量", image, [470, 346, 360, 45], r"赤铜果实的消耗数[：:]\s*[0-9]+\s*个")
+        confirm = read("Free-赤铜果实决定", image, [735, 550, 210, 65], r"^决定$", threshold=0.7)
+        if not (item and count and confirm):
+            raise StoryStopped("未确认赤铜果实的名称、用量或决定按钮，保留现场")
+        amount = int(re.search(r"[0-9]+", count.best_result.text).group())
+        if not 1 <= amount <= 5:
+            raise StoryStopped("赤铜果实用量超出预期，保留现场")
+        self.action(click, confirm, override)
+        deadline = self.clock() + 30
+        while self.clock() < deadline:
+            self.pause(1)
+            if self.reco("主线-助战界面", self.frame()):
+                mfaalog.info(f"[自动清free本] 已使用赤铜果实 {amount} 个，进入助战")
+                return
+        raise StoryStopped(f"已确认使用赤铜果实 {amount} 个，未确认进本，保留现场")
 
     def rows(self, image):
         """逐行找到 Free 标记，把 CLEAR 角标限制在该行下沿，避免串到另一关。"""

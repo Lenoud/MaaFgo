@@ -76,6 +76,7 @@ class BattleResult:
 
 
 class AutoBattleRuntime:
+    allow_direct_map_return = False
     # 没有编队证据时保留通用选卡；每次更新都替换元组，不共享可变阵容。
     roster_servant_ids: tuple[str | None, ...] = (None,) * 6
     candidate_servant_ids: tuple[str | None, ...] = ()
@@ -1153,13 +1154,17 @@ class AutoBattleRuntime:
     def _wait_turn_settled(self) -> bool:
         self._post_attack_returned_to_map = False
         self._post_attack_failure_reason = "stuck_after_attack"
-        mfaalog.diagnostic(f"[AutoBattle] _wait_turn_settled() timeout={_ANIMATION_TIMEOUT_S}s")
         getter = getattr(self.ctx, "get_node_data", None)
+        settings = (getter("原生自动战斗-高级策略配置") or {}) if getter else {}
+        timeout = (settings.get("attach") or {}).get("battle_animation_timeout_s", _ANIMATION_TIMEOUT_S)
+        if type(timeout) not in (int, float) or not 30 <= timeout <= 300:
+            timeout = _ANIMATION_TIMEOUT_S
+        mfaalog.diagnostic(f"[AutoBattle] _wait_turn_settled() timeout={timeout}s")
         guard = getter("结算-羁绊满停止") if getter else None
         preserve_bond_page = isinstance(guard, dict) and guard.get("enabled") is True
         # 羁绊守卫开启时，UNKNOWN可能正处于结算淡入；盲点会在识别前跳过羁绊页。
         # 明确的剧情仍由剧情分支处理，战后页面在羁绊检查完成后交回结算流水线。
-        result = self._wait_until(_TERMINAL_OR_MAIN, _ANIMATION_TIMEOUT_S,
+        result = self._wait_until(_TERMINAL_OR_MAIN, timeout,
                                   tap_close=not preserve_bond_page, handle_story=True,
                                   command_selection_timeout_s=3.0)
         mfaalog.diagnostic(f"[AutoBattle] _wait_turn_settled() result={result}")
@@ -1239,7 +1244,7 @@ class AutoBattleRuntime:
                     map_since = None
                     time.sleep(0.5)
                     continue
-            if handle_story and story_seen:
+            if handle_story and (story_seen or self.allow_direct_map_return):
                 # 剧情后有些关卡直接返回地图。两种独立底栏特征均命中且
                 # 稳定 3 秒才交回调度；短暂露出地图不能算完成。
                 returned = all((r := self.ctx.run_recognition(name, img)) and r.hit
@@ -1249,7 +1254,7 @@ class AutoBattleRuntime:
                         map_since = time.monotonic()
                     if time.monotonic() - map_since >= 3:
                         self._post_attack_returned_to_map = True
-                        mfaalog.info("[AutoBattle] 剧情后已稳定返回地图，交回战后调度复核")
+                        mfaalog.info("[AutoBattle] 出卡后已稳定返回地图，交回战后调度复核")
                         return True
                 else:
                     map_since = None

@@ -108,7 +108,9 @@ class StoryRunner:
 
     def _restriction_action(self, name, result):
         counts = self._restriction_action_counts
-        if counts.get(name, 0) >= 3 or sum(counts.values()) >= 20:
+        # 同一关可能依次出现四张不同的固定从者提示，共用关闭按钮。
+        limit = 6 if name == "主线限制-关闭提示" else 3
+        if counts.get(name, 0) >= limit or sum(counts.values()) >= 20:
             raise StoryStopped(f"限制编队处理重复无效：{name}，已停止，请手动检查")
         counts[name] = counts.get(name, 0) + 1
         self.action(name, result)
@@ -226,12 +228,15 @@ class StoryRunner:
             return True
         if not self.reco("主线-列表后退", image):
             return False
+        # 奏章Ⅲ地图上的返回按钮和右侧 NEXT 也会同时出现。
+        # 先排除地图专属控件，再按关卡列表处理右侧 NEXT。
+        if self.reco("主线-地图控件", image):
+            return False
         if self.reco("主线-列表NEXT", image):
             return True
         # 国服主线列表没有信息 i。NEXT 不可见时仍须识别列表，才能滚动查找。
         return bool(self.reco("主线-地图菜单", image)
-                    and self.reco("主线-地图任务图标", image)
-                    and not self.reco("主线-地图控件", image))
+                    and self.reco("主线-地图任务图标", image))
 
     def on_map(self, image):
         return bool(self.reco("主线-地图菜单", image) and self.reco("主线-地图控件", image))
@@ -701,16 +706,50 @@ class StoryRunner:
                         "custom_action_param": '{"princess_double_koyan":true}'
                     }}
                 if (not use_default and self.battles == 0
-                        and self.config.get("first_battle_profile") == "ido-britomart"):
+                        and self.config.get("first_battle_profile") in ("ido-britomart", "ido-nitocris")):
                     battle_node["action"] = {"param": {
-                        "custom_action_param": {"story_encounter": "ido-britomart"}
+                        "custom_action_param": {"story_encounter": self.config["first_battle_profile"]}
                     }}
                 if use_default:
                     battle_node["action"] = {"param": {
                         "custom_action_param": '{"native_battle_formation_reset":true}'
                     }}
+                if self.battles == 0 and self.config.get("first_battle_profile") == "ido-kagekiyo":
+                    battle_node["action"] = {"param": {
+                        "custom_action_param": {"story_encounter": "ido-kagekiyo"}
+                    }}
+                if self.battles == 0 and self.config.get("first_battle_profile") == "ido-oath":
+                    battle_node["action"] = {"param": {
+                        "custom_action_param": {"story_encounter": "ido-oath"}
+                    }}
+                if self.battles == 0 and self.config.get("first_battle_profile") in ("ido-oath-defense", "ido-oath-defense-revived"):
+                    battle_node["action"] = {"param": {
+                        "custom_action_param": {"story_encounter": self.config["first_battle_profile"]}
+                    }}
+                first_profile = self.config.get("first_battle_profile")
+                if self.battles == 0 and first_profile in (
+                        "ido-cagliostro", "ido-cagliostro-arts", "ido-twin-wings",
+                        "ido-npc-wings", "ido-count-marie", "ido-monte-cristo",
+                        "ido-final-apostle", "ido-two-dantes", "dubai-astolfo", "dubai-siege",
+                        "dubai-factory", "dubai-percival", "dubai-dark-koyan", "dubai-terminal",
+                        "dubai-eresh", "dubai-ciel", "dubai-earth", "dubai-earth-atlas", "dubai-earth-plugsuit",
+                        "dubai-kiara16", "dubai-kiara-arts", "dubai-karna", "dubai-tenoch",
+                        "dubai-bb-break", "dubai-bb-ciel", "dubai-bb-arts", "dubai-moon-halo"):
+                    battle_node["action"] = {"param": {
+                        "custom_action_param": {"story_encounter": self.config["first_battle_profile"]}
+                    }}
+                if self.battles == 0 and self.config.get("first_battle_profile") == "ido-princess-npc":
+                    battle_node["action"] = {"param": {
+                        "custom_action_param": {"story_encounter": "ido-princess-npc"}
+                    }}
                 candidates = self.config.get("resume_roster")
-                if not use_default and self.battles == 0 and isinstance(candidates, list) and len(candidates) == 6:
+                if ((not use_default or first_profile in (
+                        "ido-npc-wings", "ido-count-marie", "ido-two-dantes",
+                        "dubai-astolfo", "dubai-siege", "dubai-factory", "dubai-dark-koyan", "dubai-ciel",
+                        "dubai-karna", "dubai-tenoch", "dubai-kiara16", "dubai-kiara-arts",
+                        "dubai-bb-break", "dubai-bb-ciel", "dubai-bb-arts", "dubai-moon-halo"))
+                        and self.battles == 0
+                        and isinstance(candidates, list) and len(candidates) == 6):
                     params = battle_node.setdefault("action", {}).setdefault("param", {})
                     raw = params.get("custom_action_param", {})
                     if isinstance(raw, str):
@@ -796,7 +835,11 @@ class StoryRunner:
                 self.battles += 1
                 normal_next = self.config.get("normal_support_next")
                 if self.battles == 1 and isinstance(normal_next, list) and normal_next:
-                    if not self.ctx.override_pipeline({"进本流程": {"next": normal_next}}):
+                    restore = {"进本流程": {"next": normal_next}}
+                    normal_support = self.config.get("normal_support_node")
+                    if isinstance(normal_support, dict):
+                        restore["助战action"] = normal_support
+                    if not self.ctx.override_pipeline(restore):
                         raise StoryStopped("专用关通关后无法恢复普通助战配置")
             self.completed += 1
             self._defeat_retries = 0
@@ -828,3 +871,31 @@ class MainStoryAction(CustomAction):
             context.run_task("主线-结果提示", pipeline_override={
                 "主线-结果提示": {"focus": {"Node.Action.Starting": html.escape(message)}}})
         return CustomAction.RunResult(success=ok)
+
+
+@AgentServer.custom_action("prepare_main_story_party")
+class PrepareMainStoryParty(CustomAction):
+    def run(self, context, argv):
+        try:
+            runner = StoryRunner(context.clone())
+            target = runner.locate()
+            if target is not None:
+                runner.enter(target)
+            runner.reach_formation()
+            mfaalog.info("[主线编队准备] 已到编队确认，尚未开始战斗")
+            return CustomAction.RunResult(success=True)
+        except Exception as exc:
+            mfaalog.error(f"[主线编队准备] {exc}")
+            return CustomAction.RunResult(success=False)
+
+
+@AgentServer.custom_action("settle_main_story_only")
+class SettleMainStoryOnly(CustomAction):
+    def run(self, context, argv):
+        try:
+            runner = StoryRunner(context.clone())
+            runner.settle()
+            return CustomAction.RunResult(success=True)
+        except Exception as exc:
+            mfaalog.error(f'[主线结算恢复] {exc}')
+            return CustomAction.RunResult(success=False)
