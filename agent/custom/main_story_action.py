@@ -1,5 +1,6 @@
 """独立主线调度：支持编队页继续，每关重判地图/列表，战斗复用单场入口。"""
 import html
+import json
 import time
 
 from maa.agent.agent_server import AgentServer
@@ -704,6 +705,12 @@ class StoryRunner:
                 if not use_default and self.config.get("princess_double_koyan") is True:
                     battle_node["action"] = {"param": {
                         "custom_action_param": '{"princess_double_koyan":true}'
+                    }}
+                if not use_default and isinstance(self.config.get("roster_profile"), dict):
+                    # 角色方案优先于固定的双杀公主开关；字符串整体替换，见上方注释。
+                    battle_node["action"] = {"param": {
+                        "custom_action_param": json.dumps(
+                            {"roster_profile": self.config["roster_profile"]}, ensure_ascii=False)
                     }}
                 if (not use_default and self.battles == 0
                         and self.config.get("first_battle_profile") in ("ido-britomart", "ido-nitocris")):

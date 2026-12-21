@@ -1,0 +1,152 @@
+"""按实际前排身份绑定的通用多回合方案。
+
+方案本身不写死在代码里，而是由外部 JSON（交接仓库 ``profiles/队伍/*.json``）
+通过 ``custom_action_param.roster_profile`` 传入。配置用“角色名”描述从者与技能
+顺序，运行时按编队确认页识别到的前排身份把角色绑定到 1..3 号槽位；身份不符
+时返回 ``None``，交给通用战斗逻辑，避免把充能和增益交给剧情固定成员。
+
+配置示例::
+
+    {
+      "name": "所长+光狐+水BB",
+      "variants": [
+        {
+          "name": "锁牌",
+          "roles": {"olga": "4000100", "koyan": "604200", "bb": "2300200"},
+          "turns": [
+            {"servant_skills": [{"actor": "olga", "skill": 2},
+                                {"actor": "koyan", "skill": 3, "target": "olga"}],
+             "master_skills": [{"skill": 1}],
+             "np_order": ["olga"]}
+          ],
+          "card_policy": {"preferred": ["olga"], "np_colors": {"olga": "B"},
+                          "color_weights": {"B": 6, "A": 3, "Q": 2}}
+        }
+      ]
+    }
+
+``variants`` 按顺序尝试，第一个与前排完全匹配（同一从者可重复，按槽位顺序绑定）
+的变体生效；没有 ``variants`` 时把顶层对象当作唯一变体。
+"""
+from copy import deepcopy
+
+_DEFAULT_COLOR_WEIGHTS = {"B": 6, "A": 3, "Q": 2}
+
+
+def _servant_id(value, role):
+    text = str(value).strip()
+    if not text.isascii() or not text.isdigit():
+        raise ValueError(f"角色 {role} 的从者ID必须是数字字符串")
+    return text
+
+
+def bind_roster(roles, frontline):
+    """把角色名绑定到前排槽位；前排身份必须与角色集合完全一致。"""
+    if not isinstance(roles, dict) or not roles:
+        raise ValueError("roster_profile 缺少 roles")
+    wanted = {role: _servant_id(sid, role) for role, sid in roles.items()}
+    roster = tuple(str(sid) if sid is not None else None for sid in frontline)
+    if len(roster) != 3 or any(sid is None for sid in roster):
+        return None
+    if sorted(roster) != sorted(wanted.values()):
+        return None
+    binding, used = {}, set()
+    for role, sid in wanted.items():
+        for slot, actual in enumerate(roster, 1):
+            if slot not in used and actual == sid:
+                binding[role] = slot
+                used.add(slot)
+                break
+    return binding
+
+
+def _skill_index(value, label):
+    if type(value) is not int or not 1 <= value <= 3:
+        raise ValueError(f"{label} 的技能编号必须是 1 到 3")
+    return value
+
+
+def _slot_of(binding, role, label):
+    if role not in binding:
+        raise ValueError(f"{label} 引用了未定义的角色 {role}")
+    return binding[role]
+
+
+def _turns(variant, binding):
+    turns = []
+    for index, turn in enumerate(variant.get("turns") or [], 1):
+        if not isinstance(turn, dict):
+            raise ValueError(f"第 {index} 回合必须是对象")
+        skills = []
+        for step in turn.get("servant_skills") or []:
+            label = f"第 {index} 回合从者技能"
+            item = {"servant_slot": _slot_of(binding, step.get("actor"), label),
+                    "skill_index": _skill_index(step.get("skill"), label)}
+            if "target" in step:
+                item["target_ally"] = _slot_of(binding, step["target"], label)
+            if "target_enemy" in step:
+                item["target_enemy"] = step["target_enemy"]
+            skills.append(item)
+        masters = []
+        for step in turn.get("master_skills") or []:
+            label = f"第 {index} 回合御主技能"
+            item = {"skill_index": _skill_index(step.get("skill"), label)}
+            if "target" in step:
+                item["target_ally"] = _slot_of(binding, step["target"], label)
+            if "target_enemy" in step:
+                item["target_enemy"] = step["target_enemy"]
+            masters.append(item)
+        entry = {"servant_skills": skills,
+                 "np_order": [_slot_of(binding, role, f"第 {index} 回合宝具顺序")
+                              for role in turn.get("np_order") or []]}
+        if masters:
+            entry["master_skills"] = masters
+        if "target_enemy" in turn:
+            entry["target_enemy"] = turn["target_enemy"]
+        if isinstance(turn.get("order_change"), dict):
+            entry["order_change"] = deepcopy(turn["order_change"])
+        turns.append(entry)
+    if not turns:
+        raise ValueError("方案至少要有一个回合")
+    return turns
+
+
+def apply_profile(param, frontline):
+    """按前排身份套用首个匹配的变体；不匹配返回 None，配置错误抛 ValueError。"""
+    profile = param.get("roster_profile")
+    if not isinstance(profile, dict):
+        return None
+    variants = profile.get("variants")
+    if variants is None:
+        variants = [profile]
+    if not isinstance(variants, list) or not variants:
+        raise ValueError("roster_profile.variants 必须是非空数组")
+    for variant in variants:
+        if not isinstance(variant, dict):
+            raise ValueError("variants 的元素必须是对象")
+        roles = variant.get("roles")
+        binding = bind_roster(roles, frontline)
+        if binding is None:
+            continue
+        turns = _turns(variant, binding)
+        cards = variant.get("card_policy") or {}
+        result = deepcopy(param)
+        result.pop("roster_profile", None)
+        result["plan"] = {"turns": turns}
+        card = result.setdefault("card_policy", {})
+        card.update(np_first=cards.get("np_first", True) is not False,
+                    color_priority=list(cards.get("color_priority") or ["B", "A", "Q"]))
+        native = card.setdefault("native_strategy", {})
+        preferred = [_servant_id(roles[role], role) for role in cards.get("preferred") or []
+                     if role in roles]
+        native.update(
+            enabled=True, preferred_servant_ids=preferred, preferred_slots=[],
+            servant_priority_weight=cards.get("servant_priority_weight", 100),
+            color_weights=dict(cards.get("color_weights") or _DEFAULT_COLOR_WEIGHTS),
+            np_colors_by_servant_id={_servant_id(roles[role], role): color
+                                     for role, color in (cards.get("np_colors") or {}).items()
+                                     if role in roles},
+        )
+        result["roster_profile_variant"] = str(variant.get("name") or profile.get("name") or "")
+        return result
+    return None

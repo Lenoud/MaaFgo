@@ -29,6 +29,7 @@ import mfaalog
 from battle.core.decider import RuleDecider
 from battle.core.enums import CardColor
 from battle.core.princess_double_koyan import apply_profile as apply_princess_profile
+from battle.core.roster_plan import apply_profile as apply_roster_profile
 from battle.core.advanced_strategy import (ADVANCED_STRATEGY_FIELD,
                                           advanced_strategy_to_param,
                                           validate_advanced_strategy)
@@ -159,6 +160,24 @@ class AutoBattleAction(CustomAction):
                     mfaalog.info(f"[双杀公主] 按实际编队启用三回合方案 frontline={frontline}；公主1/3技能保留至第三回合")
                 else:
                     mfaalog.warning(f"[双杀公主] 编队不符，未套用三回合方案 frontline={frontline}；使用通用战斗")
+            if plan is None and isinstance(param.get("roster_profile"), dict):
+                frontline = tuple(
+                    slot.servant_id if slot.status == "identified" else None
+                    for slot in initial_formation.slots[:3]
+                ) if initial_formation is not None else ()
+                try:
+                    roster_param = apply_roster_profile(param, frontline)
+                except ValueError as exc:
+                    roster_param = None
+                    mfaalog.error(f"[角色方案] 配置无效，改用通用战斗：{exc}")
+                if roster_param is not None:
+                    param = roster_param
+                    plan = _parse_plan(param)
+                    mfaalog.info(f"[角色方案] 按实际编队启用「{param.get('roster_profile_variant', '')}」"
+                                 f" frontline={frontline} plan_turns={len(plan.turns) if plan else 0}")
+                else:
+                    param = {key: value for key, value in param.items() if key != "roster_profile"}
+                    mfaalog.warning(f"[角色方案] 编队不符，未套用方案 frontline={frontline}；使用通用战斗")
             profile = _parse_strategy_profile(param)
             battle_policy = _parse_battle_policy(param)
             if (battle_policy.card.native_strategy.opening_hand.enabled

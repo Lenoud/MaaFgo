@@ -61,6 +61,32 @@ def story_overrides(limit, princess=False):
     return result
 
 
+def battle_profile_overrides(profile):
+    """把交接仓库的队伍方案 JSON 变成 pipeline 覆盖：主线配置、原生入口参数与助战筛选。"""
+    if not isinstance(profile, dict) or not (profile.get("variants") or profile.get("roles")):
+        raise ValueError("队伍方案 JSON 需要 variants 或 roles")
+    plan = {key: value for key, value in profile.items() if key != "support"}
+    result = {
+        "主线-配置": {"attach": {"roster_profile": plan}},
+        "原生自动战斗入口": {"action": {"param": {"custom_action_param": {"roster_profile": plan}}}},
+    }
+    support = profile.get("support")
+    if isinstance(support, dict) and support:
+        result = deep_merge(result, {
+            "进本流程": {"next": support_next("助战action")},
+            "助战action": {"attach": {
+                "class_all": "def", "level": 0, "np_level": 0, "fallback_after_refresh": False,
+                "礼装状态": "满破", "普通助战-礼装-满破": "0_空.png",
+                "search_all_support_slots": True, "max_swipes_before_refresh": 48,
+                "allow_npc_only_support": True,
+                "skill_passive_1": "0", "skill_passive_2": "0", "skill_passive_3": "0",
+                "skill_passive_4": "0", "skill_passive_5": "0",
+                **support,
+            }, "action": {"param": {"custom_action_param": {"support_type": "normal"}}}},
+        })
+    return result
+
+
 def resolve_device(adb, requested):
     if requested:
         return requested
@@ -150,6 +176,9 @@ def run(args):
                                          "normal_support_node": normal_support}},
                 "进本流程": avenger["进本流程"], "助战action": avenger["助战action"],
             })
+        if args.battle_profile:
+            overrides = deep_merge(overrides, battle_profile_overrides(
+                json.loads(args.battle_profile.read_text(encoding="utf-8"))))
         if args.overrides:
             overrides = deep_merge(overrides, json.loads(args.overrides.read_text(encoding="utf-8")))
         if args.resume_roster:
@@ -201,6 +230,8 @@ def main():
     parser.add_argument("--entry", default="自动推主线调度", help="MaaFgo pipeline 入口")
     parser.add_argument("--first-battle-profile", choices=("ido-britomart", "ido-kagekiyo", "ido-nitocris", "ido-oath", "ido-oath-defense", "ido-oath-defense-revived", "ido-cagliostro"),
                         help="首场战斗使用指定关卡攻略，目前仅奏章Ⅱ第六节进行度3")
+    parser.add_argument("--battle-profile", type=Path,
+                        help="队伍方案 JSON：按前排身份绑定角色的多回合技能与宝具顺序，可含助战筛选")
     parser.add_argument("--overrides", type=Path, help="额外 pipeline JSON 覆盖文件")
     parser.add_argument("--resume-roster", type=lambda value: [item.strip() or None for item in value.split(",")],
                         help="恢复战斗的六个从者ID候选，以逗号分隔，未知留空；仍需实时识别核对")
