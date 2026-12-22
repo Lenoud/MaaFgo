@@ -456,7 +456,14 @@ class StoryRunner:
         return bool(self.reco("主线-地图菜单", image) and self.reco("主线-地图控件", image))
 
     def first_quest_card(self, image):
-        """带 dispFirstQuest 的战役（终章等）地图右上的「下一个」关卡卡片。"""
+        """带 dispFirstQuest 的战役（终章等）地图右上的「下一个」关卡卡片。
+
+        卡片页没有 UI 隐藏控件。普通地图上地图点的「下一个」箭头也可能落在卡片标签区域
+        （2026-12-22 终章「迦勒底亚斯内部外围」），这时按卡片偏移会点到空白处并报点击无效，
+        交给 主线-地图NEXT 按箭头下方点击。
+        """
+        if self.reco("主线-地图控件", image):
+            return None
         return self.reco("主线-下一关卡片", image)
 
     def returned_to_map(self, image):

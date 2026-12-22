@@ -32,6 +32,17 @@ class FirstQuestCardTests(unittest.TestCase):
             r.enter(r.locate())
         self.assertEqual([n for n, _ in c.actions], ["主线-下一关卡片"] * 3)
 
+    def test_normal_map_next_marker_in_card_label_area_uses_map_next(self):
+        # 普通地图（有 UI 隐藏控件）上「下一个」箭头恰好落在卡片标签区域，不能按卡片偏移点击。
+        normal_map = {"主线-地图菜单", "主线-地图控件", "主线-下一关卡片", "主线-地图NEXT"}
+        r, c = runner([normal_map, {"主线-副本列表信息"}, {"主线-副本列表信息", "主线-列表NEXT"}])
+        self.assertIsNotNone(r.locate())
+        self.assertEqual([n for n, _ in c.actions], ["主线-地图NEXT"])
+        self.assertIsNone(r._target_node)
+        r, _ = runner()
+        self.assertIsNone(r.first_quest_card(normal_map))
+        self.assertTrue(r.returned_to_map(normal_map))
+
     def test_list_next_path_is_unchanged(self):
         r, c = runner([{"跳过剧情-点击跳过"}, {"跳过剧情-确认跳过"}, {"主线-副本列表信息"}])
         self.assertEqual(r.enter(NS(box=[1, 1, 1, 1])), "story")
