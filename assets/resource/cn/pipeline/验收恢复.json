@@ -32,7 +32,7 @@
       "param": {
         "all_of": [
           {
-            "sub_name": "cn/主线灵脉石续关/主线-撤退确认/OCR1",
+            "sub_name": "cn/验收恢复/验收-确认撤退/OCR1",
             "recognition": {
               "type": "OCR",
               "param": {
