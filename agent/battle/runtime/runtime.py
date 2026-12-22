@@ -47,6 +47,10 @@ from platform_waits import is_android, platform_timeout
 
 # 选完卡后等攻击动画结束（部分长演出可能超过 60s，留足余量）
 _ANIMATION_TIMEOUT_S = 120.0
+# 出卡后等待：战场 HUD 仍在时不盲点右上角；同一过渡画面持续这么久后才在站位区轻点兜底。
+_BATTLE_HUD_NODE = "战斗_战斗中HUD"
+_HUD_STALL_TAP_AFTER_S = 45.0
+_HUD_STALL_TAP_INTERVAL_S = 20.0
 # 已进入战斗后，意外 UNKNOWN 的最大等待。
 _UNKNOWN_TIMEOUT_S = 30.0
 # 两次选卡之间留出卡牌选中态的渲染时间。
@@ -2226,6 +2230,8 @@ class AutoBattleRuntime:
             scenes is _KNOWN_SCENES or waiting_for_cards)
         reopen_cards = False
         local_misses = 0
+        hud_since = None
+        last_blank_tap = None
         while (now := time.monotonic()) < deadline:
             if self.ctx.tasker.stopping:
                 mfaalog.info("[AutoBattle] _wait_until() detected stop signal, aborting wait")
@@ -2357,7 +2363,19 @@ class AutoBattleRuntime:
                     map_since = None
             # 仅查过局部时暂不盲点，避免漏过异位的「下一步」。剧情由前面的分支处理。
             if tap_close and not story_seen and not local_only:
-                self.executor.tap_top_right_close()
+                if handle_story and self._battle_hud_visible(img):
+                    # 我方阵亡换人、敌方行动等过渡画面：连续盲点右上角会让画面长时间不前进。
+                    if hud_since is None:
+                        hud_since = now
+                        mfaalog.diagnostic("[AutoBattle] 仍在战场过渡画面，暂停右上角盲点")
+                    if now - hud_since >= _HUD_STALL_TAP_AFTER_S and (
+                            last_blank_tap is None or now - last_blank_tap >= _HUD_STALL_TAP_INTERVAL_S):
+                        mfaalog.info("[自动战斗] 战场过渡画面持续较久，在我方站位区轻点一次")
+                        self.executor.tap_battle_blank()
+                        last_blank_tap = now
+                else:
+                    hud_since = None
+                    self.executor.tap_top_right_close()
             time.sleep(0.5)
         mfaalog.info(f"[AutoBattle] _wait_until() timed out")
         # 只在出卡等待自然超时时补查。停止、截图失败、剧情处理失败等提前返回不走这里。
@@ -2366,6 +2384,14 @@ class AutoBattleRuntime:
             mfaalog.info("[自动推主线] 出卡后等待超时，已识别到地图或副本列表，交回主线流程复核。")
             return True
         return False
+
+    def _battle_hud_visible(self, img) -> bool:
+        """右上角战斗信息仍在（还在战场上）。旧资源或其他服没有此节点时按不可见处理，保留原盲点。"""
+        getter = getattr(self.ctx, "get_node_data", None)
+        if not callable(getter) or not getter(_BATTLE_HUD_NODE):
+            return False
+        result = self.ctx.run_recognition(_BATTLE_HUD_NODE, img)
+        return bool(result and result.hit)
 
     def _check_story_return_on_timeout(self) -> bool:
         node = "主线-出卡超时返回检查"

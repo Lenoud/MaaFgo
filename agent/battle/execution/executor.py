@@ -118,6 +118,10 @@ class Executor:
         """点击右上角关闭按钮，用于等待时持续点击以关闭可能弹出的遮挡层。"""
         self._click(coords.TOP_RIGHT_CLOSE)
 
+    def tap_battle_blank(self) -> None:
+        """战场上我方站位区的空白点：不选敌方目标，也不打开按钮，只用于过渡画面的兜底轻点。"""
+        self._click(coords.BATTLE_BLANK)
+
     def order_change(self, starting_member_idx: int, sub_member_idx: int) -> bool:
         self._click(coords.ORDER_CHANGE_MEMBER[starting_member_idx])
         time.sleep(_ORDER_CHANGE_STEP_DELAY_S)

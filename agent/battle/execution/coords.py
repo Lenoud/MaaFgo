@@ -103,6 +103,9 @@ SKILL_USE_DIALOG_CLOSE_BTN = center(SKILL_USE_DIALOG_CLOSE_ROI)
 # 通用右上角关闭点（用于等待时持续点击以关闭可能弹出的遮挡层）
 TOP_RIGHT_CLOSE = (1240, 20)
 
+# 战场我方站位区（从者立绘位置），点击不会切换敌方目标，用于过渡画面的兜底轻点
+BATTLE_BLANK = (640, 470)
+
 # 换人界面（Order Change）选择从者 ROI 框 (1..6)
 ORDER_CHANGE_MEMBER_ROI = {
     1: (119, 343, 21, 20),
