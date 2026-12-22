@@ -175,6 +175,8 @@ class StoryRunner:
         self._target_node = None
         # 任务启动时已在战斗中：首场按六槽未知身份接管，与 --resume-roster ",,,,," 相同。
         self._resume_unknown_roster = False
+        # 进本时按方案摆放自有槽位与礼装，每次任务只成功做一次。
+        self._party_setup_done = False
         self.reset_restriction_state()
 
     def reset_restriction_state(self):
@@ -1190,6 +1192,7 @@ class StoryRunner:
             if not self.ctx.override_pipeline(override):
                 raise StoryStopped("无法初始化本场编队会话")
             self.reach_formation()
+            self._apply_party_setup()
             for name in _BATTLE_RESET:
                 self.ctx.clear_hit_count(name)
             if self._start_formation_battle() is False:
@@ -1214,6 +1217,48 @@ class StoryRunner:
                 use_default = True
         finally:
             sessions.finish(root, token)
+
+    def _apply_party_setup(self):
+        """按方案在队伍确认页摆放自有槽位与礼装；每次任务只成功做一次。
+
+        主线-配置.attach.party_setup 由 Mac runner 从队伍方案的 entry_party 生成，形如
+        [{"slot": 1, "servant_id": 4000100, "equip_id": 9400480}]。只替换列出的自有槽位，
+        助战与剧情固定成员保持不动。限制编队、活动编队、已在战斗中或不在队伍确认页时跳过，
+        留到下一关再试；替换失败时保留现场停止，不带着未知编队开战。
+        """
+        setup = self.config.get("party_setup")
+        if not setup or getattr(self, "_party_setup_done", False) or getattr(self, "current_restricted", False):
+            return
+        if not self.reco("进本-队伍确认", self.frame()):
+            return
+        names = [f"编队准备-槽{item['slot']}" for item in setup]
+        override = {}
+        for index, item in enumerate(setup):
+            param = {"slot": int(item["slot"]), "servant_id": int(item["servant_id"])}
+            if item.get("equip_id") is not None:
+                param["equip_id"] = int(item["equip_id"])
+            override[names[index]] = {
+                "action": {"type": "Custom", "param": {
+                    "custom_action": "replace_local_party_slot", "custom_action_param": param}},
+                "next": [names[index + 1] if index + 1 < len(names) else "自动编队-编队决定"],
+                "on_error": [],
+            }
+        override["自动编队-编队决定"] = {"next": [], "on_error": []}
+        summary = "、".join(f"{item['slot']}号位={item['servant_id']}"
+                           + (f"（礼装 {item['equip_id']}）" if item.get("equip_id") else "")
+                           for item in setup)
+        mfaalog.info(f"[{self.task_name}] 按方案摆放编队：{summary}")
+        detail = self.ctx.run_task(names[0], pipeline_override=override)
+        self.check_stop()
+        if detail is None or not detail.status.succeeded:
+            raise StoryStopped("按方案摆放编队或更换礼装失败，已保留现场。请核对编队页与礼装仓库后重试。")
+        deadline = self.clock() + self.timeout
+        while not self.reco("进本-队伍确认", self.frame()):
+            if self.clock() >= deadline:
+                raise StoryStopped("按方案摆放编队后未回到队伍确认页，已保留现场。")
+            self.pause()
+        self._party_setup_done = True
+        mfaalog.info(f"[{self.task_name}] 编队与礼装已按方案摆好")
 
     def settle(self):
         deadline = self.clock() + self.timeout

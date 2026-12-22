@@ -135,6 +135,34 @@ def missing_support_ce(attach, resources):
     return missing
 
 
+def party_setup(profile):
+    """队伍方案的 entry_party 指向 party 里的一个布局：进本时按它摆放自有槽位与礼装。"""
+    name = profile.get("entry_party")
+    if name is None:
+        return None
+    slots = (profile.get("party") or {}).get(name) if isinstance(name, str) else None
+    if not isinstance(slots, list) or not slots:
+        raise ValueError(f"entry_party「{name}」在 party 里没有槽位列表")
+    result, seen = [], set()
+    for item in slots:
+        if not isinstance(item, dict):
+            raise ValueError("party 槽位必须是对象")
+        slot, servant = item.get("slot"), str(item.get("servant_id", "")).strip()
+        if type(slot) is not int or not 1 <= slot <= 6 or slot in seen:
+            raise ValueError(f"party 槽位号无效或重复：{slot}")
+        if not servant.isdigit() or int(servant) <= 0:
+            raise ValueError(f"party 槽位 {slot} 的 servant_id 无效")
+        seen.add(slot)
+        entry = {"slot": slot, "servant_id": int(servant)}
+        equip = item.get("equip_id")
+        if equip is not None:
+            if isinstance(equip, bool) or not str(equip).strip().isdigit() or int(equip) <= 0:
+                raise ValueError(f"party 槽位 {slot} 的 equip_id 无效")
+            entry["equip_id"] = int(equip)
+        result.append(entry)
+    return result
+
+
 def battle_profile_overrides(profile):
     """把交接仓库的队伍方案 JSON 变成 pipeline 覆盖：主线配置、原生入口参数与助战筛选。"""
     if not isinstance(profile, dict) or not (profile.get("variants") or profile.get("roles")):
@@ -144,6 +172,9 @@ def battle_profile_overrides(profile):
         "主线-配置": {"attach": {"roster_profile": plan}},
         "原生自动战斗入口": {"action": {"param": {"custom_action_param": {"roster_profile": plan}}}},
     }
+    setup = party_setup(profile)
+    if setup:
+        result["主线-配置"]["attach"]["party_setup"] = setup
     support = profile.get("support")
     if isinstance(support, dict) and support:
         result = deep_merge(result, {
