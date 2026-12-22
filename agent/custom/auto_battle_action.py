@@ -826,6 +826,24 @@ def _without_formation_strategy(param: dict) -> dict:
     return result
 
 
+_SKILL_CAP_KEY = "native_battle_max_skills_per_turn"
+
+
+def _with_skill_cap(param: dict, attach: dict) -> dict:
+    """章节规则可限制每回合自动放技能的个数，default/editor/manual 与旧白名单分支都生效。
+
+    例如终章冬木 7/8：单回合用到第 3、6、9 个技能时敌方充能 +2。逐回合方案里的技能不受影响。
+    """
+    if _SKILL_CAP_KEY not in attach:
+        return param
+    cap = attach[_SKILL_CAP_KEY]
+    if type(cap) is not int or not 0 <= cap <= 9:
+        raise ValueError("每回合技能上限必须是 0～9 的整数，0 表示不限制")
+    skill = dict(param.get("skill_policy") or {})
+    skill["max_skills_per_turn"] = cap
+    return {**param, "skill_policy": skill}
+
+
 def _battle_param_with_attached_config(context, node_name: str, param: dict,
                                      share_data: dict | None = None) -> dict:
     """读取所有原生入口共用的策略节点，保留固定来源与逐回合动作。
@@ -858,7 +876,7 @@ def _battle_param_with_attached_config(context, node_name: str, param: dict,
             strategy = advanced_strategy_to_param()
         # Replacing these three whitelisted fields prevents old hidden values,
         # trial-specific identities, or another source from leaking in.
-        return {**copy.deepcopy(param), **strategy}
+        return _with_skill_cap({**copy.deepcopy(param), **strategy}, attach)
     config = attach.get("native_battle_config")
     if not isinstance(config, dict):
         raise ValueError(f"{config_node} 缺少 native_battle_config 对象")
@@ -906,7 +924,7 @@ def _battle_param_with_attached_config(context, node_name: str, param: dict,
         result = merge(result, {"card_policy": {"native_strategy": {
             "opening_hand": opening_override,
         }}})
-    return result
+    return _with_skill_cap(result, attach)
 
 
 @AgentServer.custom_recognition("support_fallback_active")

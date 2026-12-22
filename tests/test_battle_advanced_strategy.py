@@ -192,6 +192,22 @@ class StrategySourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "补牌优先级"):
             self.resolve(context("manual", native_battle_fill_priority="broken"))
 
+    def test_skill_cap_applies_to_every_source_and_keeps_plans(self):
+        param = {"plan": {"turns": [{"np_order": [2]}]}}
+        for mode in ("default", "editor", "manual"):
+            with self.subTest(mode=mode):
+                result = self.resolve(context(mode, native_battle_max_skills_per_turn=2), param)
+                policy = _parse_battle_policy(result)
+                self.assertEqual(policy.skill.max_skills_per_turn, 2)
+                self.assertTrue(policy.skill.auto_servant_skills)
+                self.assertEqual(result["plan"], param["plan"])
+        self.assertEqual(_parse_battle_policy(self.resolve(context("default"))).skill.max_skills_per_turn, 0)
+
+    def test_invalid_skill_cap_is_rejected(self):
+        for cap in (True, -1, 10, 2.0, "2", None):
+            with self.subTest(cap=cap), self.assertRaisesRegex(ValueError, "每回合技能上限"):
+                self.resolve(context("default", native_battle_max_skills_per_turn=cap))
+
     def test_manual_opening_picture_selection_and_json_target_work(self):
         for target in ({"native_battle_opening_hand_selected_servant": "605300"},
                        {"native_strategy_overrides": '{"opening_hand":{"servant_slot":2}}'}):
