@@ -15,6 +15,7 @@ from battle.runtime.formation_session import (context_session, restriction_entry
 from battle.runtime.bond_stop_state import BOND_GOAL_REASONS, bond_stops
 from bond_stop_action import (BondStopReached, check_settlement_bond_stop,
                               skip_bond_check_for_restricted_formation)
+from drop_action import DropStopReached, check_settlement_drops
 
 
 # Context 克隆隔离节点配置，但框架命中计数属于任务状态，跨关仍需重置。
@@ -1200,6 +1201,10 @@ class StoryRunner:
             image = self.frame()
             if self.mode == "native":
                 check_settlement_bond_stop(self.ctx, image, controller=self.controller)
+            try:
+                check_settlement_drops(self.ctx, image)
+            except DropStopReached as exc:
+                raise StoryStopped(str(exc)) from exc
             self.failure(image)
             # 弹窗先处理，避免误认弹窗后透出的地图。
             handled = False

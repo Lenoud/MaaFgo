@@ -55,6 +55,7 @@ import strengthening_action
 import free_quest_recognition
 import free_quest_action
 import ap_action
+import drop_action
 import ordeal_call_action
 
 

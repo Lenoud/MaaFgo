@@ -1,0 +1,24 @@
+{
+    "结算-掉落记录": {
+        "doc": "默认关闭。战利品页（右下“下一步”）每场记录一次掉落：按 attach 截图、按物品与礼装图标计数并累计；只有达到 stop_at 时命中并停止任务，停在战利品页，否则不命中、继续结算。图标从本地缓存读取，用 battle.data.drop_catalog 预取。借鉴 FGA 的掉落截图与素材、礼装计数思路。",
+        "enabled": false,
+        "recognition": {
+            "type": "Custom",
+            "param": {
+                "custom_recognition": "native_drop_record"
+            }
+        },
+        "action": {
+            "type": "StopTask"
+        },
+        "focus": {
+            "Node.Action.Starting": "已达到掉落停止条件，停在战利品页。"
+        },
+        "attach": {
+            "screenshot": true,
+            "items": [],
+            "ces": [],
+            "max_screenshots": 300
+        }
+    }
+}

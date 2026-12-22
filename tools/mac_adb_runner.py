@@ -139,7 +139,7 @@ def run(args):
     agent = subprocess.Popen(
         [sys.executable, "-u", str(ROOT / "agent" / "main.py"), client.identifier],
         cwd=ROOT, stdout=agent_log, stderr=subprocess.STDOUT,
-        env={**os.environ, "MAAFGO_RESOURCE_DIR": str(resources)},
+        env={**os.environ, "MAAFGO_RESOURCE_DIR": str(resources), "MAAFGO_RUNTIME_DIR": str(runtime)},
     )
     try:
         if not client.connect():
