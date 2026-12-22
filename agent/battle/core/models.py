@@ -12,7 +12,8 @@ from .special_skills import SpecialSkillChoices
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
-from .enums import CardColor, PrimitiveKind, Scene
+from .enums import CardAffinity, CardColor, PrimitiveKind, Scene
+from .face_priority import FacePriorityToken
 
 SCHEMA_VERSION = 2
 # 按血条排列从左到右编号：单排或第二排 1..3，第一排 4..6。
@@ -133,6 +134,8 @@ class CommandCard:
     can_attack: bool = True          # 封印/无法行动的面卡仍可选作回合占位
     blocked_reason: str = ""
     crit_percent: int | None = None  # 画面显示的暴击率，无法确认时为 None
+    # 卡面上方的克制/抵抗标识；未识别或未启用识别时为普通。
+    affinity: CardAffinity = CardAffinity.NORMAL
     # 未通过的候选不参与卡牌比较、归属置信度或出卡决策。
     fallback_match: FaceCardFallback | None = field(default=None, compare=False, repr=False)
 
@@ -282,6 +285,8 @@ class TurnPlan:
     # 跳过整个分支或其中一部分都不会改变主线 BattlePlan 的选择顺序。
     extra_turns: Tuple[TurnPlan, ...] = ()
     special_choices: SpecialSkillChoices = SpecialSkillChoices()
+    # 本回合普通卡的 FGA 式出卡优先级；空表示沿用全场的 CardPolicy.face_priority。
+    face_priority: Tuple[FacePriorityToken, ...] = ()
 
 
 @dataclass(frozen=True)

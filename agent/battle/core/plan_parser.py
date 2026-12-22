@@ -9,6 +9,7 @@ import math
 from typing import Tuple
 
 from battle.core.enums import CardColor
+from battle.core.face_priority import parse_face_priority
 from battle.core.models import (BattlePlan, MasterSkillAction, OrderChangeAction,
                                 ServantSkillAction, TurnPlan, is_enemy_slot, is_slot)
 from battle.core.policy import (BattlePolicy, CardPolicy, Goal, NativeCardStrategy, OpeningHandPolicy, SkillPolicy,
@@ -143,6 +144,7 @@ def _parse_turns(turns_data: list, *, is_extra: bool = False) -> tuple[TurnPlan,
             np_order=np_order,
             target_enemy=td.get("target_enemy"),
             extra_turns=_parse_turns(extras, is_extra=True) if extras else (),
+            face_priority=parse_face_priority(td.get("face_priority")),
         ))
 
     return tuple(turns)
@@ -246,6 +248,7 @@ def _parse_battle_policy(param: dict) -> BattlePolicy:
         np_first=bool(card_param.get("np_first", True)),
         prefer_mighty_chain=bool(card_param.get("prefer_mighty_chain", True)),
         native_strategy=_parse_native_card_strategy(card_param.get("native_strategy")),
+        face_priority=parse_face_priority(card_param.get("face_priority")),
     )
 
     skill_param = param.get("skill_policy", {})

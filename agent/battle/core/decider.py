@@ -24,6 +24,7 @@ from .enums import CardColor, PrimitiveKind, Scene
 from .models import (BattleAction, BattlePlan, BattleState, CardPick,
                      CommandCard, PlannedCard, ServantSkillAction, TurnPlan, is_slot)
 from .policy import BattlePolicy, CardPolicy, Goal, NativeCardStrategy, SkillPolicy
+from .face_priority import face_priority_score
 
 import mfaalog
 
@@ -87,6 +88,9 @@ class RuleDecider:
     def decide_turn(self, state: BattleState, turn_index: int, turn: TurnPlan | None) -> BattleAction:
         """主回合和实际触发的额外回合共用技能与出卡策略，不改写原计划。"""
         card_policy = self._card_policy_for(state)
+        if turn is not None and turn.face_priority:
+            # 回合（波次）级出卡优先级只作用于本回合，覆盖全场默认值。
+            card_policy = replace(card_policy, face_priority=turn.face_priority)
 
         if state.scene is Scene.MAIN_BATTLE:
             return self._decide_main_battle(state, turn_index, turn, card_policy)
@@ -375,12 +379,17 @@ def _native_card_score(
         for pick in wildcard_picks
     )
     owner_scores = (wildcard_owner_score, owner_score) if wildcard_picks else (owner_score,)
+    # FGA 式优先级只给自动补位的普通卡计分；明确绑定的卡与宝具占位但不得分。
+    priority_score = (face_priority_score(
+        (faces[pick.slot] if pick.kind is PrimitiveKind.SELECT_CARD and faces[pick.slot] in automatic else None
+         for pick in picks), policy.face_priority),) if policy.face_priority else ()
     if not native.enabled:
         # Disabling enhanced chains preserves the original ordinary-card score,
         # while an explicitly selected servant-first ordering still applies.
         attackable, known_colors, chain_score = _face_order_score(automatic, policy)
-        return ((attackable, known_colors, *owner_scores, chain_score) if native.fill_priority == "servant"
-                else (attackable, known_colors, chain_score, *owner_scores))
+        return ((attackable, known_colors, *priority_score, *owner_scores, chain_score)
+                if native.fill_priority == "servant"
+                else (attackable, known_colors, *priority_score, chain_score, *owner_scores))
     weights = {c: len(policy.color_priority) - i for i, c in enumerate(policy.color_priority)}
     weights.update(native.color_weights)
     np_id_colors = dict(native.np_colors_by_servant_id)
@@ -464,8 +473,9 @@ def _native_card_score(
                         and identities[face_index] == identities[np_index]):
                     score -= native.np_color_preservation_weight
     chain_scores = (*chain_priorities, score)
-    return ((attackable, known_colors, *owner_scores, *chain_scores) if native.fill_priority == "servant"
-            else (attackable, known_colors, *chain_scores, *owner_scores))
+    return ((attackable, known_colors, *priority_score, *owner_scores, *chain_scores)
+            if native.fill_priority == "servant"
+            else (attackable, known_colors, *priority_score, *chain_scores, *owner_scores))
 
 
 def _auto_servant_skills(
@@ -560,7 +570,11 @@ def _best_face_order(
     need: int,
     policy: CardPolicy,
 ) -> List[int]:
-    best = max(permutations(cards, need), key=lambda seq: _face_order_score(seq, policy))
+    def key(seq):
+        attackable, known_colors, chain_score = _face_order_score(seq, policy)
+        return attackable, known_colors, face_priority_score(seq, policy.face_priority), chain_score
+
+    best = max(permutations(cards, need), key=key)
     return [card.ui_slot for card in best]
 
 

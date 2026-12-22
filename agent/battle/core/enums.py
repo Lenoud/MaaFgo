@@ -20,6 +20,13 @@ class CardColor(str, Enum):
     QUICK = "Q"
 
 
+class CardAffinity(str, Enum):
+    """指令卡上方的相性标识：克制、抵抗或无标识（普通）。未识别时按普通处理。"""
+    NORMAL = "normal"
+    WEAK = "weak"
+    RESIST = "resist"
+
+
 class PrimitiveKind(str, Enum):
     SELECT_ENEMY = "select_enemy"
     SELECT_CARD = "select_card"   # 下排面卡

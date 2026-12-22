@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Tuple
 
 from .enums import CardColor
+from .face_priority import FacePriorityToken
 
 
 class Goal(str, Enum):
@@ -69,6 +70,8 @@ class CardPolicy:
     np_first: bool = True                 # 有宝具卡则优先出
     prefer_mighty_chain: bool = True      # 三色连锁（红蓝绿各一张）优先
     native_strategy: NativeCardStrategy = field(default_factory=NativeCardStrategy)
+    # FGA 式普通卡优先级（相性、卡色、归属槽位）；非空时在“能出卡、卡色已识别”之后优先比较。
+    face_priority: Tuple[FacePriorityToken, ...] = ()
 
 
 @dataclass(frozen=True)

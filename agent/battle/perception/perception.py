@@ -24,6 +24,7 @@ from ..core.models import (OLGA_TARGETS, REGULAR_ENEMY_SLOTS, BattleState, Comma
 from ..core.policy import SkillPolicy
 from ..data.servant_identity import canonical_servant_id, servant_has_attack_np
 from . import config
+from .card_affinity import read_card_affinities, save_affinity_sample
 from .card_owner import CommandCardOwnerRecognizer
 from .composed_card import ComposedCardRecognizer
 from .frontline import FrontlineIdentity, FrontlineServantRecognizer
@@ -120,6 +121,8 @@ def build(
                 for card in cards
             )
         cards = _read_crit_percents(context, img, cards)
+        cards = read_card_affinities(img, cards)
+        save_affinity_sample(img, cards)
         np_cards = tuple(c for c in (_detect_np(context, img, s, np_owners.get(s))
                                     for s in config.FRONTLINE_SLOTS) if c)
         servants = _command_servants(frontline_servant_ids or (), cards, np_cards)

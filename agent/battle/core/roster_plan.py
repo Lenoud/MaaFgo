@@ -33,8 +33,17 @@
 主回合出卡后读取右上角 BATTLE x/y，波次没变（敌人未清完）才依次执行这些补刀回合，
 波次推进就跳过，下一主回合仍对应下一波，不会因为一波没打完而整体错位。补刀回合
 与主回合同样用角色名书写，不能再嵌套；写整数 N 表示 N 个只出普通卡的补刀回合。
+
+出卡优先级（借鉴 FGA 的 CardPriority 与从者优先）：``card_policy`` 或单个回合可写
+``face_priority``，如 ``"WB, B, WA, A, WQ, Q, RB, RA, RQ"``，W 为克制、R 为抵抗、
+无前缀为普通；``WB@olga`` 只匹配该角色的卡。``attackers`` 按主力、副手顺序列角色，
+把不带角色的优先级依次展开到每位打手，之后才轮到其他人的卡；只写 ``attackers``
+时用默认顺序（克制、普通、抵抗，各档内按 ``color_priority``）。回合写了就覆盖全场。
 """
+import re
 from copy import deepcopy
+
+from battle.core.face_priority import parse_face_priority
 
 _DEFAULT_COLOR_WEIGHTS = {"B": 6, "A": 3, "Q": 2}
 
@@ -78,6 +87,53 @@ def _slot_of(binding, role, label):
     return binding[role]
 
 
+_PRIORITY_BODY = re.compile(r"^[WR]?[BAQ]$")
+
+
+def _priority_items(value, label):
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, list):
+        items = value
+    else:
+        raise ValueError(f"{label}出卡优先级必须是逗号分隔的字符串或字符串数组")
+    result = []
+    for item in items:
+        text = str(item).strip()
+        body, _, role = text.partition("@")
+        body = body.strip().upper()
+        if not _PRIORITY_BODY.fullmatch(body):
+            raise ValueError(f"{label}出卡优先级项 {text or '（空）'} 无法识别，应为可选 W/R 加 B/A/Q，"
+                             "可再加 @角色，例如 WB、RQ、WB@olga")
+        result.append((body, role.strip() or None))
+    return result
+
+
+def _default_priority(color_priority):
+    colors = [str(c).strip().upper() for c in (color_priority or ["B", "A", "Q"])]
+    return [(f"{prefix}{color}", None) for prefix in ("W", "", "R") for color in colors]
+
+
+def _face_priority(spec, binding, label, color_priority=None):
+    """把角色名书写的优先级转成槽位格式字符串列表；没有配置返回 None。"""
+    raw = spec.get("face_priority")
+    attackers = spec.get("attackers")
+    if raw in (None, "", []) and not attackers:
+        return None
+    if attackers is not None and (not isinstance(attackers, list) or not attackers):
+        raise ValueError(f"{label}attackers 必须是非空的角色名数组，按主力、副手顺序书写")
+    items = _priority_items(raw, label) if raw not in (None, "", []) else _default_priority(color_priority)
+    if attackers:
+        if any(role for _, role in items):
+            raise ValueError(f"{label}写了 attackers 时，face_priority 各项不要再带 @角色")
+        bodies = [body for body, _ in items]
+        items = [(body, role) for role in attackers for body in bodies] + [(body, None) for body in bodies]
+    tokens = [f"{body}@{_slot_of(binding, role, f'{label}出卡优先级')}" if role else body
+              for body, role in items]
+    parse_face_priority(tokens)  # 统一校验重复与格式
+    return tokens
+
+
 def _turn_entry(turn, binding, label):
     """把一个用角色名书写的回合转换为 plan_parser 的槽位格式。"""
     if not isinstance(turn, dict):
@@ -108,6 +164,9 @@ def _turn_entry(turn, binding, label):
         entry["target_enemy"] = turn["target_enemy"]
     if isinstance(turn.get("order_change"), dict):
         entry["order_change"] = deepcopy(turn["order_change"])
+    priority = _face_priority(turn, binding, label)
+    if priority:
+        entry["face_priority"] = priority
     return entry
 
 
@@ -169,8 +228,12 @@ def apply_profile(param, frontline):
         card = result.setdefault("card_policy", {})
         card.update(np_first=cards.get("np_first", True) is not False,
                     color_priority=list(cards.get("color_priority") or ["B", "A", "Q"]))
+        priority = _face_priority(cards, binding, "card_policy ", card["color_priority"])
+        if priority:
+            card["face_priority"] = priority
         native = card.setdefault("native_strategy", {})
-        preferred = [_servant_id(roles[role], role) for role in cards.get("preferred") or []
+        preferred = [_servant_id(roles[role], role)
+                     for role in cards.get("preferred") or cards.get("attackers") or []
                      if role in roles]
         native.update(
             enabled=True, preferred_servant_ids=preferred, preferred_slots=[],
