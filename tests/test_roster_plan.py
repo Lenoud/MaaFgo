@@ -7,9 +7,10 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "agent"), str(ROOT / "agent/custom")]
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "agent"), str(ROOT / "agent/custom")]
 from battle.core.roster_plan import apply_profile, bind_roster
 from battle.core.plan_parser import _parse_plan, _parse_battle_policy
+from battle.core.models import ServantSkillAction
 
 spec = importlib.util.spec_from_file_location("mac_adb_runner", ROOT / "tools/mac_adb_runner.py")
 runner = importlib.util.module_from_spec(spec)
@@ -106,6 +107,75 @@ class RosterPlanTests(unittest.TestCase):
         json.dumps(overrides, ensure_ascii=False)
         with self.assertRaises(ValueError):
             runner.battle_profile_overrides({"name": "空"})
+
+
+def _wave_profile(wave_extra_turns=None):
+    variant = {
+        "name": "按波次",
+        "roles": {"olga": OLGA, "koyan": KOYAN, "bb": BB},
+        "turns": [
+            {"servant_skills": [{"actor": "olga", "skill": 2}], "np_order": ["olga"]},
+            {"servant_skills": [{"actor": "koyan", "skill": 1, "target": "olga"}], "np_order": ["olga"]},
+            {"servant_skills": [], "np_order": ["olga", "bb"]},
+        ],
+    }
+    if wave_extra_turns is not None:
+        variant["wave_extra_turns"] = wave_extra_turns
+    return {"variants": [variant]}
+
+
+class RosterWaveSyncTests(unittest.TestCase):
+    """借鉴 FGA 按波次推进：一波没清完时先补刀，计划不整体错位。"""
+
+    def test_wave_extra_turns_apply_to_every_main_turn_with_role_binding(self):
+        param = apply_profile({"roster_profile": _wave_profile([{"np_order": ["olga"]}, {}])},
+                              (KOYAN, OLGA, BB))
+        plan = _parse_plan(param)
+        self.assertEqual(len(plan.turns), 3)
+        for turn in plan.turns:
+            self.assertEqual([extra.np_order for extra in turn.extra_turns], [(2,), ()])
+
+    def test_turn_level_extra_turns_override_default_and_integer_means_face_cards(self):
+        profile = _wave_profile(1)
+        variant = profile["variants"][0]
+        variant["turns"][1]["extra_turns"] = 0
+        variant["turns"][2]["extra_turns"] = [{"servant_skills": [{"actor": "bb", "skill": 2}],
+                                               "np_order": ["bb"]}]
+        plan = _parse_plan(apply_profile({"roster_profile": profile}, (OLGA, KOYAN, BB)))
+        self.assertEqual(len(plan.turns[0].extra_turns), 1)
+        self.assertEqual(plan.turns[0].extra_turns[0].np_order, ())
+        self.assertEqual(plan.turns[1].extra_turns, ())
+        self.assertEqual(plan.turns[2].extra_turns[0].servant_skills, (ServantSkillAction(3, 2),))
+        self.assertEqual(plan.turns[2].extra_turns[0].np_order, (3,))
+
+    def test_invalid_extra_turns_are_rejected(self):
+        for bad in (6, -1, "2", [{"extra_turns": 1}], [{}] * 6, [{"np_order": ["merlin"]}]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                apply_profile({"roster_profile": _wave_profile(bad)}, (OLGA, KOYAN, BB))
+
+    def test_uncleared_wave_runs_extra_turn_before_next_main_turn(self):
+        from test_battle_extra_turn_runtime import replay, skills
+        frontline = (OLGA, KOYAN, BB)
+        guarded = _parse_plan(apply_profile({"roster_profile": _wave_profile([{"np_order": ["olga"]}])},
+                                            frontline))
+        unguarded = _parse_plan(apply_profile({"roster_profile": _wave_profile()}, frontline))
+        koyan_charge = (ServantSkillAction(2, 1, target_ally=1),)
+
+        # 第一波一回合没打完：右上角连续两次仍是 1/3，之后才进入 2/3、3/3。
+        run, events = replay(guarded, 4, [(1, 3), (1, 3), (2, 3), (3, 3)])
+        self.assertTrue(run.run().ok)
+        played = skills(events)
+        self.assertEqual([index for index, *_ in played], [0, 0, 1, 2])
+        self.assertEqual(played[1][1], ())              # 补刀回合不放技能
+        self.assertEqual(played[2][1], koyan_charge)    # 光狐充能落在第二波
+
+        # 不写补刀时按回合推进，第二回合的光狐充能会打在第一波残敌上。
+        run, events = replay(unguarded, 4, [])
+        self.assertTrue(run.run().ok)
+        played = skills(events)
+        self.assertEqual([index for index, *_ in played][:3], [0, 1, 2])
+        self.assertEqual(played[1][1], koyan_charge)
+        run._confirm_wave.assert_not_called()
 
 
 if __name__ == "__main__":

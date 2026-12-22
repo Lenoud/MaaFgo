@@ -27,6 +27,12 @@
 
 ``variants`` 按顺序尝试，第一个与前排完全匹配（同一从者可重复，按槽位顺序绑定）
 的变体生效；没有 ``variants`` 时把顶层对象当作唯一变体。
+
+按波次对齐（借鉴 FGA 自动技能里用 ``,#,`` 分隔波次的思路）：每个主回合可以写
+``extra_turns``，变体也可以写 ``wave_extra_turns`` 作为所有主回合的默认值。运行时在
+主回合出卡后读取右上角 BATTLE x/y，波次没变（敌人未清完）才依次执行这些补刀回合，
+波次推进就跳过，下一主回合仍对应下一波，不会因为一波没打完而整体错位。补刀回合
+与主回合同样用角色名书写，不能再嵌套；写整数 N 表示 N 个只出普通卡的补刀回合。
 """
 from copy import deepcopy
 
@@ -72,39 +78,66 @@ def _slot_of(binding, role, label):
     return binding[role]
 
 
+def _turn_entry(turn, binding, label):
+    """把一个用角色名书写的回合转换为 plan_parser 的槽位格式。"""
+    if not isinstance(turn, dict):
+        raise ValueError(f"{label}必须是对象")
+    skills = []
+    for step in turn.get("servant_skills") or []:
+        item = {"servant_slot": _slot_of(binding, step.get("actor"), f"{label}从者技能"),
+                "skill_index": _skill_index(step.get("skill"), f"{label}从者技能")}
+        if "target" in step:
+            item["target_ally"] = _slot_of(binding, step["target"], f"{label}从者技能")
+        if "target_enemy" in step:
+            item["target_enemy"] = step["target_enemy"]
+        skills.append(item)
+    masters = []
+    for step in turn.get("master_skills") or []:
+        item = {"skill_index": _skill_index(step.get("skill"), f"{label}御主技能")}
+        if "target" in step:
+            item["target_ally"] = _slot_of(binding, step["target"], f"{label}御主技能")
+        if "target_enemy" in step:
+            item["target_enemy"] = step["target_enemy"]
+        masters.append(item)
+    entry = {"servant_skills": skills,
+             "np_order": [_slot_of(binding, role, f"{label}宝具顺序")
+                          for role in turn.get("np_order") or []]}
+    if masters:
+        entry["master_skills"] = masters
+    if "target_enemy" in turn:
+        entry["target_enemy"] = turn["target_enemy"]
+    if isinstance(turn.get("order_change"), dict):
+        entry["order_change"] = deepcopy(turn["order_change"])
+    return entry
+
+
+def _extra_turns(value, binding, label):
+    """补刀回合：整数 N 表示 N 个普通卡回合，数组逐项转换，不允许再嵌套。"""
+    if value is None:
+        return []
+    if type(value) is int:
+        if not 0 <= value <= 5:
+            raise ValueError(f"{label}补刀回合数必须是 0 到 5")
+        return [{} for _ in range(value)]
+    if not isinstance(value, list) or len(value) > 5:
+        raise ValueError(f"{label}补刀回合必须是整数或不超过 5 项的数组")
+    result = []
+    for index, extra in enumerate(value, 1):
+        if isinstance(extra, dict) and "extra_turns" in extra:
+            raise ValueError(f"{label}第 {index} 个补刀回合不能再嵌套补刀")
+        result.append(_turn_entry(extra, binding, f"{label}第 {index} 个补刀回合"))
+    return result
+
+
 def _turns(variant, binding):
+    default_extra = variant.get("wave_extra_turns")
     turns = []
     for index, turn in enumerate(variant.get("turns") or [], 1):
-        if not isinstance(turn, dict):
-            raise ValueError(f"第 {index} 回合必须是对象")
-        skills = []
-        for step in turn.get("servant_skills") or []:
-            label = f"第 {index} 回合从者技能"
-            item = {"servant_slot": _slot_of(binding, step.get("actor"), label),
-                    "skill_index": _skill_index(step.get("skill"), label)}
-            if "target" in step:
-                item["target_ally"] = _slot_of(binding, step["target"], label)
-            if "target_enemy" in step:
-                item["target_enemy"] = step["target_enemy"]
-            skills.append(item)
-        masters = []
-        for step in turn.get("master_skills") or []:
-            label = f"第 {index} 回合御主技能"
-            item = {"skill_index": _skill_index(step.get("skill"), label)}
-            if "target" in step:
-                item["target_ally"] = _slot_of(binding, step["target"], label)
-            if "target_enemy" in step:
-                item["target_enemy"] = step["target_enemy"]
-            masters.append(item)
-        entry = {"servant_skills": skills,
-                 "np_order": [_slot_of(binding, role, f"第 {index} 回合宝具顺序")
-                              for role in turn.get("np_order") or []]}
-        if masters:
-            entry["master_skills"] = masters
-        if "target_enemy" in turn:
-            entry["target_enemy"] = turn["target_enemy"]
-        if isinstance(turn.get("order_change"), dict):
-            entry["order_change"] = deepcopy(turn["order_change"])
+        label = f"第 {index} 回合"
+        entry = _turn_entry(turn, binding, label)
+        extra = _extra_turns(turn.get("extra_turns", default_extra), binding, label)
+        if extra:
+            entry["extra_turns"] = extra
         turns.append(entry)
     if not turns:
         raise ValueError("方案至少要有一个回合")
