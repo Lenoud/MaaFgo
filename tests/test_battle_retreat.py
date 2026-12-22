@@ -35,7 +35,13 @@ class BattleRetreatPipelineTests(unittest.TestCase):
 
     def test_flow_order_and_guards(self):
         entry = self.own["战斗中撤退"]
-        self.assertEqual(entry["next"], ["[JumpBack]战斗撤退-选卡返回", "战斗撤退-打开战斗菜单"])
+        self.assertEqual(entry["next"], ["[JumpBack]战斗撤退-选卡返回", "战斗撤退-续关页撤退",
+                                         "战斗撤退-打开战斗菜单"])
+        # 续关页只认带亮白底门控的撤退按钮，之后同样走撤退确认框。
+        defeat = self.own["战斗撤退-续关页撤退"]
+        self.assertEqual(defeat["recognition"]["param"]["all_of"], ["战斗失败_不回主界面"])
+        self.assertEqual(defeat["next"], ["战斗撤退-确认撤退"])
+        self.assertEqual(len(self.nodes["战斗失败_不回主界面"]["recognition"]["param"]["all_of"]), 2)
         menu = self.own["战斗撤退-打开战斗菜单"]["recognition"]["param"]
         self.assertEqual(menu["all_of"], ["战斗撤退-菜单上字", "战斗撤退-菜单下字"])
         self.assertEqual(self.own["战斗撤退-选择撤退"]["recognition"]["param"]["expected"], ["^撤退$"])
@@ -46,7 +52,8 @@ class BattleRetreatPipelineTests(unittest.TestCase):
         self.assertIn("主线-下一关卡片", self.own["战斗撤退-已回到地图"]["recognition"]["param"]["any_of"])
 
     def test_every_wait_ends_in_failure_not_silent_success(self):
-        for name in ("战斗中撤退", "战斗撤退-打开战斗菜单", "战斗撤退-选择撤退", "战斗撤退-确认撤退"):
+        for name in ("战斗中撤退", "战斗撤退-续关页撤退", "战斗撤退-打开战斗菜单", "战斗撤退-选择撤退",
+                     "战斗撤退-确认撤退"):
             with self.subTest(node=name):
                 self.assertEqual(self.own[name]["on_error"], ["战斗撤退-未完成"])
         self.assertEqual(self.own["战斗撤退-未完成"]["next"], ["战斗撤退-失败"])
