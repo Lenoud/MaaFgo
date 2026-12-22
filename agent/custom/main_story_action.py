@@ -171,6 +171,10 @@ class StoryRunner:
         self._defeat_retries = 0
         self._dialogue_choices = {}
         self._spirit_stones_used = 0
+        # locate 命中的关卡入口节点；终章等战役是地图右上的「下一个」卡片，不是列表 NEXT。
+        self._target_node = None
+        # 任务启动时已在战斗中：首场按六槽未知身份接管，与 --resume-roster ",,,,," 相同。
+        self._resume_unknown_roster = False
         self.reset_restriction_state()
 
     def reset_restriction_state(self):
@@ -449,6 +453,14 @@ class StoryRunner:
     def on_map(self, image):
         return bool(self.reco("主线-地图菜单", image) and self.reco("主线-地图控件", image))
 
+    def first_quest_card(self, image):
+        """带 dispFirstQuest 的战役（终章等）地图右上的「下一个」关卡卡片。"""
+        return self.reco("主线-下一关卡片", image)
+
+    def returned_to_map(self, image):
+        """战后、剧情后或撤退后回到地图；卡片地图没有 UI 隐藏控件，单独认。"""
+        return bool(self.on_map(image) or self.first_quest_card(image))
+
     def map_target(self, image):
         if self._mictlan is None:
             title = self.ctx.run_recognition("主线-黄金树海标题", image)
@@ -578,7 +590,7 @@ class StoryRunner:
             image = self.frame()
             if self.interrupt(image):
                 stable = 0
-            elif self.panel(image) or self.on_map(image):
+            elif self.panel(image) or self.returned_to_map(image):
                 stable += 1
                 if stable >= 2:
                     return True
@@ -735,8 +747,17 @@ class StoryRunner:
             # 客户端重启后可能停在助战页，应交给现有助战交接逻辑恢复。
             if self.reco("主线-助战界面", image):
                 return None
-            if self.config.get("resume_roster") and self.reco("进本-战斗主界面已出现", image):
-                return None
+            if self.reco("进本-战斗主界面已出现", image):
+                if self.config.get("resume_roster"):
+                    return None
+                if self.completed == 0 and self.battles == 0:
+                    # 上次运行停在战斗中途：直接接管，身份在战斗里实时核对。
+                    mfaalog.info(f"[{self.task_name}] 启动时已在战斗中，按未知编队接管本场")
+                    self._resume_unknown_roster = True
+                    return None
+            if card := self.first_quest_card(image):
+                self._target_node = "主线-下一关卡片"
+                return card
             if self.panel(image):
                 result = self.find_in_panel(image)
                 if result:
@@ -852,8 +873,10 @@ class StoryRunner:
         raise StoryStopped("拖动地图后未重新找到主线目标，无法继续点击。请将 NEXT 所在地图点移到可见区域后重试。")
 
     def enter(self, result):
-        self.action("主线-列表NEXT", result)
-        return self.wait_after_quest_click()
+        # 子类和测试可能绕过 __init__，缺省按列表 NEXT 处理。
+        node, self._target_node = getattr(self, "_target_node", None) or "主线-列表NEXT", None
+        self.action(node, result)
+        return self.wait_after_quest_click(node)
 
     def story_end_screen(self, image):
         """子任务可在本关已跳过剧情并领取报酬后，额外确认专属的返回界面。"""
@@ -901,14 +924,17 @@ class StoryRunner:
                 self.pause(1)
                 continue
             panel = self.panel(image)
-            returned = panel or self.on_map(image) or (reward_seen and self.story_end_screen(image))
+            card = None if panel else self.first_quest_card(image)
+            returned = (panel or card or self.on_map(image)
+                        or (reward_seen and self.story_end_screen(image)))
             if returned and departed and story_seen:
                 if return_since is None:
                     return_since = self.clock()
                 # 剧情间可能短暂露出列表/地图；等待页面稳定和跳过后的切换窗口。
                 if self.clock() - return_since >= 3 and self.clock() >= self.skip_settle_until:
                     return "story"
-            elif panel and not departed and self.clock() - last_click > 5:
+            elif (panel or (card and quest_node == "主线-下一关卡片")) and not departed \
+                    and self.clock() - last_click > 5:
                 # 前面的逐项识别可能已耗时数秒，原截图上的列表此时可能变成助战。
                 # 重拍并重新处理进本状态，禁止用旧帧上的 NEXT 坐标直接补点。
                 image = self.frame()
@@ -924,7 +950,7 @@ class StoryRunner:
                     departed |= is_story
                     return_since = None
                     continue
-                if not self.panel(image):
+                if not (self.panel(image) or quest_node == "主线-下一关卡片"):
                     # 加载或其他过渡画面不补点，下一轮继续按新截图判断。
                     continue
                 result = self.reco(quest_node, image)
@@ -1136,6 +1162,8 @@ class StoryRunner:
         elif self.config.get("princess_double_koyan") is True:
             param["princess_double_koyan"] = True
         candidates = self.config.get("resume_roster")
+        if getattr(self, "_resume_unknown_roster", False) and not candidates:
+            candidates = [None] * 6
         if self.battles == 0 and isinstance(candidates, list) and len(candidates) == 6:
             param["chaldea_share"] = {"team": {
                 "onFieldSvts": [{"svtId": sid} if sid else None for sid in candidates[:3]],
@@ -1228,7 +1256,7 @@ class StoryRunner:
                 stable_return = 0
                 self.pause(1)
                 continue
-            if self.panel(image) or self.on_map(image):
+            if self.panel(image) or self.returned_to_map(image):
                 stable_return += 1
                 if stable_return >= 2:
                     return
