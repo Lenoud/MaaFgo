@@ -6,7 +6,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "agent"), str(ROOT / "agent/custom")]
@@ -114,6 +115,81 @@ class SupportCEProfileTests(unittest.TestCase):
             for path in (bare, other):
                 with self.subTest(path=path.name), patch.dict(os.environ, {"MAAFGO_RESOURCE_DIR": str(path)}):
                     self.assertEqual(support._ce_pack_sources(), ((support._ROOT_DIR, False),))
+
+
+class SupportCERelaxTests(unittest.TestCase):
+    """刷新若干次仍没有带指定礼装的目标从者时放宽礼装，其余条件不变；未设置时保持严格。"""
+
+    def setUp(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import test_support_fallback as harness   # 用模块引用，避免把它的用例重复收进本文件
+        self.harness = harness
+        harness.sessions.stop_owner("")
+        self.addCleanup(harness.sessions.stop_owner, "")
+        for target in ("support_action.time.sleep", "support_action.mfaalog.info",
+                       "support_action.mfaalog.error", "support_action.mfaalog.warning"):
+            item = patch(target)
+            item.start()
+            self.addCleanup(item.stop)
+        item = patch("support_action.MAX_SWIPE_BEFORE_REFRESH", 2)
+        item.start()
+        self.addCleanup(item.stop)
+
+    def context(self, relax=None, fail_on_refresh=None):
+        ctx = self.harness.Context(enabled=False)
+        ctx.attach.update({"礼装状态": "满破", "普通助战-礼装-满破": ["support-ce:9403520"]})
+        if relax is not None:
+            ctx.attach["ce_relax_after_refresh"] = relax
+        original = ctx.run_task
+
+        def run_task(entry, pipeline_override=None):
+            if entry == "助战刷新" and fail_on_refresh and ctx.refreshes + 1 >= fail_on_refresh:
+                ctx.entries.append(entry)
+                ctx.refreshes += 1
+                return NS(status=NS(succeeded=False))
+            return original(entry, pipeline_override)
+
+        ctx.run_task = run_task
+        return ctx
+
+    def search(self, ctx):
+        # 从者及其余条件总能匹配，礼装永远不匹配：只有放宽礼装后才会选中。
+        action = support.SupportAction()
+        mocks = {
+            "_get_servant_map": {"test": {"images": ["test.png"]}},
+            "_get_detector": NS(detect=lambda image: [(0, 0, 100, 100, .99)]),
+            "_init_scale": None, "_tap": None, "_swipe": None, "_shot_base": object(),
+            "_ref_shift": (0, 0), "_match_ce": False, "_match_servant": True,
+            "_check_active_skills": True, "_match_level": True, "_match_np": True,
+            "_match_bond": True, "_match_passive": True, "_restore_active_skill_view": True,
+        }
+        for name, value in mocks.items():
+            setattr(action, name, Mock(return_value=value))
+        action._ensure_skill_view = Mock(side_effect=lambda *args: args[-1])
+        result = action.run(ctx, NS(node_name="助战action", custom_action_param="{}"))
+        return result, action
+
+    def test_relax_after_configured_refreshes_keeps_servant_requirement(self):
+        ctx = self.context(relax=1)
+        result, action = self.search(ctx)
+        self.assertTrue(result.success)
+        self.assertEqual(ctx.refreshes, 2)
+        self.assertTrue(action._match_ce.called)
+        self.assertTrue(action._match_servant.called)
+
+    def test_without_option_ce_stays_strict(self):
+        ctx = self.context(fail_on_refresh=3)
+        result, action = self.search(ctx)
+        self.assertFalse(result.success)
+        self.assertEqual(ctx.refreshes, 3)
+        self.assertTrue(action._match_ce.called)
+
+    def test_invalid_option_is_rejected(self):
+        for value in (-1, 21, True, "1", 1.5):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                support._ce_relax_after_refresh({"ce_relax_after_refresh": value})
+        self.assertIsNone(support._ce_relax_after_refresh({}))
+        self.assertEqual(support._ce_relax_after_refresh({"ce_relax_after_refresh": 0}), 0)
 
 
 if __name__ == "__main__":

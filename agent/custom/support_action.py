@@ -239,6 +239,20 @@ def _max_swipes_before_refresh(attach):
     return value
 
 
+def _ce_relax_after_refresh(attach):
+    """刷新这么多次仍没有符合礼装条件的助战时，放宽为不限礼装；未设置时保持严格。"""
+    value = attach.get("ce_relax_after_refresh")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 20:
+        raise ValueError("ce_relax_after_refresh 必须是 0～20 的整数（刷新次数），不放宽时请删除该项。")
+    return value
+
+
+def _ce_required(ce_targets):
+    return any(name not in EMPTY_CE for choices, _ in ce_targets for name, _ in choices)
+
+
 def _active_support_tab(image):
     """以图标外缘的蓝色选中边框辨认当前页签，供临时切换 MIX 后恢复。"""
     if image is None:
@@ -1436,6 +1450,7 @@ class SupportAction(CustomAction):
             attach = node.get("attach") or {}
             max_swipes_before_refresh = _max_swipes_before_refresh(attach)
             fallback_enabled = attach.get("fallback_after_refresh") is True
+            ce_relax_after = _ce_relax_after_refresh(attach)
             root, token = None, ""
             try:
                 root, token = context_session(context)
@@ -1810,6 +1825,11 @@ class SupportAction(CustomAction):
                     swipe_count = 0
                     if fallback_enabled and refresh_count >= FALLBACK_REFRESH_LIMIT:
                         return self._select_fallback(context, controller, root, token)
+                    if ce_relax_after is not None and refresh_count >= ce_relax_after and _ce_required(ce_targets):
+                        # eligible_rows 在调用时读取同一个列表，清空后从者、技能等其余条件照旧。
+                        mfaalog.warning(f"[SupportAction] 已刷新{refresh_count}次仍无符合礼装条件的助战，"
+                                        "放宽为不限礼装，其余条件不变")
+                        ce_targets.clear()
                     mfaalog.info(f"[SupportAction] 连续{max_swipes_before_refresh}次滑动未匹配, 执行{REFRESH_TASK}")
                     detail = context.run_task(REFRESH_TASK)
                     if context.tasker.stopping:
