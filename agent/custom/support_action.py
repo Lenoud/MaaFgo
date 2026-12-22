@@ -381,17 +381,43 @@ def _ce_builtin_names():
         return {}
 
 
+def _external_pack_root():
+    """外部资源目录（Mac 运行器的 MAAFGO_RESOURCE_DIR）里有生成好的 SupportCE 时返回其上级目录。
+
+    prepare_android.py 把助战礼装模板生成到 <资源目录>/SupportCE；support_ce 的随包布局是
+    <root>/resource/SupportCE，所以这里返回资源目录的上级，并要求目录名正是 resource。
+    """
+    external = os.environ.get("MAAFGO_RESOURCE_DIR")
+    if not external:
+        return None
+    resource = os.path.abspath(external)
+    if os.path.basename(resource) != "resource":
+        return None
+    if not os.path.isfile(os.path.join(resource, "SupportCE", "manifest.json")):
+        return None
+    return os.path.dirname(resource)
+
+
 def _ce_pack_sources():
-    # 安卓先查随版本更新的资源，再兼容手动安装的 config/SupportCE。
-    return (True, False) if is_android() else (False,)
+    """返回 (root, bundled) 查找顺序。
+
+    安卓先查随版本更新的资源，再兼容手动安装的 config/SupportCE；Mac 运行器指定了外部资源
+    目录时，先查其中随资源生成的模板，再查手动安装的扩展。
+    """
+    if is_android():
+        return ((_ROOT_DIR, True), (_ROOT_DIR, False))
+    external = _external_pack_root()
+    if external:
+        return ((external, True), (_ROOT_DIR, False))
+    return ((_ROOT_DIR, False),)
 
 
 def _support_ce_name(equip_id):
     name = _ce_builtin_names().get(str(equip_id))
     if name:
         return name
-    for bundled in _ce_pack_sources():
-        for entry in extension_entries(_ROOT_DIR, bundled=bundled):
+    for root, bundled in _ce_pack_sources():
+        for entry in extension_entries(root, bundled=bundled):
             if str(entry["id"]) == str(equip_id):
                 return entry["name"]
     from chaldea.game_data import get_equip_name
@@ -417,8 +443,8 @@ def _ce_template_paths(ce_dir, ce_name, status, equip_id=None):
         if os.path.basename(ce_name) != ce_name or "\\" in ce_name or ":" in ce_name:
             continue
         paths.append(os.path.join(ce_dir, sub, ce_name) if sub else os.path.join(ce_dir, ce_name))
-        for bundled in _ce_pack_sources():
-            templates = resolve_external_templates(_ROOT_DIR, ce_name, sub, equip_id, bundled=bundled)
+        for root, bundled in _ce_pack_sources():
+            templates = resolve_external_templates(root, ce_name, sub, equip_id, bundled=bundled)
             if templates:
                 external.extend(map(str, templates))
                 break

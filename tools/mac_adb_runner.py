@@ -61,6 +61,80 @@ def story_overrides(limit, princess=False):
     return result
 
 
+def _ce_candidate(value):
+    """礼装写成编号（推荐，跨版本稳定）或国服名称；名称可带或不带 .png。"""
+    if isinstance(value, bool):
+        raise ValueError("support.ce 只接受礼装编号或名称")
+    if isinstance(value, int) or (isinstance(value, str) and value.strip().isdigit()):
+        equip_id = int(value)
+        if equip_id <= 0:
+            raise ValueError(f"support.ce 礼装编号无效：{value}")
+        return f"support-ce:{equip_id}"
+    if isinstance(value, str) and value.strip():
+        name = value.strip()
+        if "/" in name or "\\" in name or ":" in name:
+            raise ValueError(f"support.ce 礼装名称不能含路径符号：{name}")
+        return name if name.endswith(".png") else name + ".png"
+    raise ValueError("support.ce 只接受礼装编号或名称")
+
+
+def support_attach(support):
+    """队伍方案的 support 字段转成 助战action 的 attach。
+
+    除原生键外支持两个简写：ce（礼装，单个或列表，任一命中即可）与 ce_mlb（true 只要
+    满破；false 或省略为不限满破状态，同 FGA 的 MLB 勾选）。只作用于普通助战的礼装格。
+    """
+    attach = dict(support)
+    ce = attach.pop("ce", None)
+    mlb = attach.pop("ce_mlb", None)
+    if ce is None:
+        if mlb is not None:
+            raise ValueError("support.ce_mlb 需要和 support.ce 一起写")
+        return attach
+    values = ce if isinstance(ce, list) else [ce]
+    if not values:
+        raise ValueError("support.ce 不能为空列表；不限礼装时省略 ce")
+    if mlb is not None and not isinstance(mlb, bool):
+        raise ValueError("support.ce_mlb 只能是 true 或 false")
+    status = "满破" if mlb else "任意"
+    attach["礼装状态"] = status
+    attach[f"普通助战-礼装-{status}"] = list(dict.fromkeys(_ce_candidate(value) for value in values))
+    return attach
+
+
+def missing_support_ce(attach, resources):
+    """返回 attach 要求、但识别资源里没有对应状态助战模板的礼装，用于连接手机前报错。"""
+    status = attach.get("礼装状态")
+    names = attach.get(f"普通助战-礼装-{status}")
+    if not isinstance(names, list):
+        return []
+    agent_dir = str(ROOT / "agent")
+    if agent_dir not in sys.path:
+        sys.path.insert(0, agent_dir)
+    from support_ce import normalized_name, resolve_external_templates
+    builtin = json.loads((ROOT / "agent/utils/Chaldea/equip_names_CN.json").read_text(encoding="utf-8-sig"))
+    resources = Path(resources).resolve()
+    lizhuang = resources / "base" / "image" / "lizhuang"
+    states = ("满破", "非满破") if status == "任意" else (status,)
+    packs = [(ROOT, False)]
+    if resources.name == "resource":
+        packs.insert(0, (resources.parent, True))
+    missing = []
+    for name in names:
+        equip_id, filename = None, name
+        if name.startswith("support-ce:"):
+            equip_id = int(name.split(":", 1)[1])
+            known = builtin.get(str(equip_id))
+            filename = normalized_name(known) + ".png" if known else f"f_{equip_id}0.png"
+        found = any((lizhuang / state / filename).is_file()
+                    or any(resolve_external_templates(root, filename, state, equip_id, bundled=bundled)
+                           for root, bundled in packs)
+                    for state in states)
+        if not found:
+            missing.append(name)
+    return missing
+
+
 def battle_profile_overrides(profile):
     """把交接仓库的队伍方案 JSON 变成 pipeline 覆盖：主线配置、原生入口参数与助战筛选。"""
     if not isinstance(profile, dict) or not (profile.get("variants") or profile.get("roles")):
@@ -81,7 +155,7 @@ def battle_profile_overrides(profile):
                 "allow_npc_only_support": True,
                 "skill_passive_1": "0", "skill_passive_2": "0", "skill_passive_3": "0",
                 "skill_passive_4": "0", "skill_passive_5": "0",
-                **support,
+                **support_attach(support),
             }, "action": {"param": {"custom_action_param": {"support_type": "normal"}}}},
         })
     return result
@@ -112,6 +186,15 @@ def run(args):
     resources = args.resource_dir.resolve()
     if not (resources / "base" / "pipeline").is_dir():
         raise ValueError("--resource-dir 需要指向包含 base/cn 的编译后 resource 目录")
+    # 队伍方案先解析并核对助战礼装模板，缺图时在连接手机前就停下。
+    profile_overrides = None
+    if args.battle_profile:
+        profile_overrides = battle_profile_overrides(
+            json.loads(args.battle_profile.read_text(encoding="utf-8")))
+        missing = missing_support_ce(profile_overrides.get("助战action", {}).get("attach", {}), resources)
+        if missing:
+            raise ValueError("队伍方案要求的助战礼装没有识别模板：" + "、".join(missing)
+                             + "。请改用礼装编号，或重新生成资源后重试")
     runtime = args.runtime_dir.resolve()
     runtime.mkdir(parents=True, exist_ok=True)
     Toolkit.init_option(runtime)
@@ -176,9 +259,8 @@ def run(args):
                                          "normal_support_node": normal_support}},
                 "进本流程": avenger["进本流程"], "助战action": avenger["助战action"],
             })
-        if args.battle_profile:
-            overrides = deep_merge(overrides, battle_profile_overrides(
-                json.loads(args.battle_profile.read_text(encoding="utf-8"))))
+        if profile_overrides:
+            overrides = deep_merge(overrides, profile_overrides)
         if args.overrides:
             overrides = deep_merge(overrides, json.loads(args.overrides.read_text(encoding="utf-8")))
         if args.resume_roster:
