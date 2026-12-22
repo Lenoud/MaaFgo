@@ -275,8 +275,38 @@ class ExtraTurnRuntimeTests(unittest.TestCase):
         run, events = replay(sample_plan(), 5, [(1, 1)] * 5, max_turns=5)
         result = run.run()
         self.assertEqual((result.reason, result.turns), ("max_turns_exceeded", 5))
-        self.assertTrue(all(index == 0 for index, *_ in skills(events)))
+        # 单波关第 1 回合不插补刀，第 2 回合按方案出技能，之后走通用策略。
+        self.assertEqual([index for index, *_ in skills(events)], [0, 1, 2, 3, 4])
+        self.assertEqual(skills(events)[1][1], (ServantSkillAction(3, 3),))
         self.assertEqual(len(cards(events)), 5)
+        run._confirm_wave.assert_called_once_with(Scene.MAIN_BATTLE)
+
+    def test_final_wave_with_later_main_turns_skips_extras_once_per_turn(self):
+        guarded = TurnPlan(extra_turns=(TurnPlan(np_order=(2,)),))
+        plan = BattlePlan((guarded, guarded, TurnPlan(np_order=(1,))))
+        run, events = replay(plan, 3, [(1, 1), (1, 1)])
+        self.assertTrue(run.run().ok)
+        # 两个带补刀的主回合都在最后一波开始，各读一次场次，选卡页不重复读。
+        self.assertEqual([index for index, *_ in skills(events)], [0, 1, 2])
+        self.assertEqual(run._confirm_wave.call_count, 2)
+        self.assertIsNone(run._extra)
+        self.assertEqual(run._final_wave_no_extra_turn, 1)
+
+    def test_final_wave_skip_only_when_later_main_turn_exists(self):
+        guarded = TurnPlan(extra_turns=(TurnPlan(np_order=(2,)),))
+        # 第 2 回合在 3/3 开始且后面还有主回合：不补刀；第 1 回合在 1/3 照常补刀。
+        plan = BattlePlan((guarded, guarded, TurnPlan()))
+        run, events = replay(plan, 4, [(1, 3), (1, 3), (3, 3)])
+        self.assertTrue(run.run().ok)
+        self.assertEqual([index for index, *_ in skills(events)], [0, 0, 1, 2])
+        self.assertEqual(run._final_wave_no_extra_turn, 1)
+        self.assertEqual(run._confirm_wave.call_count, 3)
+        # 最后一个主回合在最后一波开始时仍按方案补刀（例如收尾宝具后补面卡）。
+        last = BattlePlan((TurnPlan(), guarded))
+        run, events = replay(last, 3, [(1, 1), (1, 1)])
+        self.assertTrue(run.run().ok)
+        self.assertEqual([index for index, *_ in skills(events)], [0, 1, 1])
+        self.assertIsNotNone(run._extra)
 
 
 if __name__ == "__main__":

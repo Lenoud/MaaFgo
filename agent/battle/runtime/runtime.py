@@ -166,6 +166,8 @@ class AutoBattleRuntime:
     _extra: _ExtraTurns | None = None
     # 非空表示本场已停用补刀，记录最近提示的主回合，避免选卡页重复提示。
     _last_skipped_extra_turn: int | None = None
+    # 最后一波开始、后面还有主回合时不插补刀的主回合序号；同回合选卡页沿用，不再读场次。
+    _final_wave_no_extra_turn: int | None = None
     # 最近的主界面截图和同帧已读出的状态。技能返回时仅保存截图，按需核对施法者。
     _skill_frontline_observation: tuple[BattleState | None, object | None] = (None, None)
     _wait_counts: Counter[str] | None = None
@@ -329,6 +331,7 @@ class AutoBattleRuntime:
         plan_turn = 0
         self._extra = None
         self._last_skipped_extra_turn = None
+        self._final_wave_no_extra_turn = None
         opening_waits = 0
         native = self.battle_policy.card.native_strategy
         opening = native.opening_hand
@@ -669,6 +672,8 @@ class AutoBattleRuntime:
         turn = plan.active_turn(index)
         if turn is None or not turn.extra_turns or (self._extra and not self._extra.pending):
             return index
+        if self._extra is None and index == self._final_wave_no_extra_turn:
+            return index
         wave = self._confirm_wave(scene) if self._last_skipped_extra_turn is None else None
         if self.ctx.tasker.stopping:
             return None
@@ -701,6 +706,12 @@ class AutoBattleRuntime:
             turn = plan.active_turn(index)
             mfaalog.info(f"[额外回合] 已进入 {progress}，结束第 {index} 回合的补刀")
         if turn and turn.extra_turns:
+            if wave[0] == wave[1] and plan.active_turn(index + 1) is not None:
+                # 已在最后一波且后面还有主回合：补刀只会把后续主回合往后推。单波 Boss 关
+                # （BATTLE 1/1、多条血）的第 2、3 回合技能和宝具因此被延后，2026-12-22 冬木 6/8 实测。
+                mfaalog.info(f"[额外回合] 第 {index+1} 回合开始于最后一波 {progress}，后面还有主回合，不插补刀")
+                self._final_wave_no_extra_turn = index
+                return index
             self._extra = _ExtraTurns(wave, turn.extra_turns)
             mfaalog.info(f"[额外回合] 第 {index+1} 回合开始于 {progress}")
         return index
