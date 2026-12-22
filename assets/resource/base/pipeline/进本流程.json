@@ -9,9 +9,12 @@
             "[JumpBack]进本-攻略提示关闭",
             "进本-队伍确认",
             "进本-战斗主界面已出现",
+            "[JumpBack]跳过剧情-强制选项",
+            "[JumpBack]跳过剧情-灰色继续",
             "[JumpBack]进本-盲点跳过剧情"
         ],
         "on_error": [
+            "全局-支援不存在",
             "进本流程-超时重试"
         ],
         "timeout": 30000
@@ -59,8 +62,9 @@
             }
         },
         "post_delay": 1500,
-        "timeout": 60000,
+        "timeout": 300000,
         "next": [
+            "全局-支援不存在",
             "[JumpBack]进本-关闭告知弹窗",
             "进本-选择助战",
             "[JumpBack]进本-自动编队确认",
@@ -68,6 +72,8 @@
             "[JumpBack]进本-攻略提示关闭",
             "进本-队伍确认",
             "进本-战斗主界面已出现",
+            "[JumpBack]跳过剧情-强制选项",
+            "[JumpBack]跳过剧情-灰色继续",
             "[JumpBack]进本-盲点跳过剧情"
         ],
         "on_error": []
@@ -105,7 +111,7 @@
             }
         },
         "post_delay": 0,
-        "timeout": 60000,
+        "timeout": 300000,
         "attach": {
             "ce": "",
             "ce_1": "",
@@ -118,18 +124,21 @@
             "skill_passive": ""
         },
         "next": [
+            "全局-支援不存在",
             "[JumpBack]进本-关闭告知弹窗",
             "[JumpBack]进本-自动编队确认",
             "[JumpBack]进本-编成条件提示",
             "[JumpBack]进本-攻略提示关闭",
             "进本-队伍确认",
             "进本-战斗主界面已出现",
+            "[JumpBack]跳过剧情-强制选项",
+            "[JumpBack]跳过剧情-灰色继续",
             "[JumpBack]进本-盲点跳过剧情"
         ],
         "on_error": []
     },
     "Chaldea助战action": {
-        "doc": "助战阶段(Chaldea 配置): 先读取已启用的 Chaldea 队伍并筛选唯一标记助战，复用助战action的头像/OCR筛选。可选刷新10次仍无目标时选择首个助战，按会话标记跳过队伍校验、自动编队、羁绊补齐和身份采集，改用无配置原生战斗。默认关闭兜底；输入、队伍解析或缺少礼装模板等配置错误仍立即失败。",
+        "doc": "助战阶段（Chaldea 配置）：读取队伍中的唯一助战并复用自定义助战筛选。启用兜底时，刷新5次仍无目标则选择首个助战，绕过 Chaldea 队伍校验、自动编队与羁绊补齐，并使用当前游戏编队。配置错误仍立即失败。",
         "recognition": {
             "type": "Or",
             "param": {
@@ -159,19 +168,22 @@
                 }
             }
         },
-        "timeout": 60000,
+        "timeout": 300000,
         "attach": {
             "chaldea_enabled": false,
             "chaldea_import_source": "",
             "fallback_after_refresh": false
         },
         "next": [
+            "全局-支援不存在",
             "[JumpBack]进本-关闭告知弹窗",
             "[JumpBack]进本-自动编队确认",
             "[JumpBack]进本-编成条件提示",
             "[JumpBack]进本-攻略提示关闭",
             "进本-队伍确认",
             "进本-战斗主界面已出现",
+            "[JumpBack]跳过剧情-强制选项",
+            "[JumpBack]跳过剧情-灰色继续",
             "[JumpBack]进本-盲点跳过剧情"
         ],
         "on_error": []
@@ -213,14 +225,26 @@
         "post_delay": 1000,
         "next": []
     },
-    "进本-编成条件提示": {
-        "doc": "编队页的‘編成条件’说明弹窗，2026-10-15日服现场为最多4名自有从者，MaaMCP匹配0.999999，关闭后出现自动编队框。专门匹配标题后点击底部‘閉じる’，与进本-自动编队确认并列JumpBack轮询；两者均可单独出现或先后出现，关闭后重新判断，不直接跳到自动编队。不要将其当成要求人工调整的主线-编制限制（編成制限）。",
+    "进本-编成条件提示特征": {
         "recognition": {
             "type": "TemplateMatch",
             "param": {
                 "template": "battle/编成条件提示.png",
                 "roi": [480, 55, 320, 90],
                 "threshold": 0.9
+            }
+        },
+        "action": {"type": "DoNothing"},
+        "next": [],
+        "on_error": []
+    },
+    "进本-编成条件提示": {
+        "doc": "开启编队限制处理后，匹配‘編成条件’说明弹窗，点击底部‘閉じる’并记录本场编队限制，再由 JumpBack 重新判断队伍确认或自动编队弹窗。",
+        "recognition": {
+            "type": "And",
+            "param": {
+                "all_of": ["进本-编队限制已开启", "进本-编成条件提示特征"],
+                "box_index": 1
             }
         },
         "action": {
@@ -230,10 +254,16 @@
             }
         },
         "post_delay": 1000,
-        "next": []
+        "next": ["进本-记录编队限制"]
     },
-    "进本-自动编队确认": {
-        "doc": "助战后特殊关卡的游戏自动编队确认框；只匹配右侧‘自動編成する’。2026-10-15日服实测命中1.000，点击后停在编队编辑页，必须接自动编队-编队决定，再通过JumpBack回原调度；不替代后续Chaldea编队。主线run_action不执行next，需显式调用同一决定节点。",
+    "进本-记录编队限制": {
+        "action": {"type": "Custom", "param": {"custom_action": "mark_native_formation_restricted"}},
+        "pre_delay": 0,
+        "post_delay": 0,
+        "next": [],
+        "on_error": []
+    },
+    "进本-自动编队确认特征": {
         "recognition": {
             "type": "TemplateMatch",
             "param": {
@@ -247,19 +277,40 @@
                 "threshold": 0.9
             }
         },
+        "action": {"type": "DoNothing"},
+        "next": [],
+        "on_error": []
+    },
+    "进本-自动编队确认": {
+        "doc": "开启编队限制处理后，匹配右侧‘自動編成する’，记入本关限制并等待编队决定。2026-10-15日服在自动确认后进入编队编辑页。",
+        "recognition": {
+            "type": "And",
+            "param": {
+                "all_of": ["进本-编队限制已开启", "进本-自动编队确认特征"],
+                "box_index": 1
+            }
+        },
         "action": {
             "type": "Click"
         },
         "post_delay": 1000,
         "next": [
-            "自动编队-编队决定"
+            "进本-限制编队决定"
         ]
     },
+    "进本-限制编队决定": {
+        "action": {"type": "Custom", "param": {"custom_action": "mark_native_formation_restricted"}},
+        "pre_delay": 0,
+        "post_delay": 0,
+        "next": ["自动编队-编队决定"],
+        "on_error": []
+    },
     "进本-队伍确认": {
-        "doc": "编队阶段入口: 正向识别开始任务/战斗开始按钮后进入编队处理调度。默认直接点击开始；启用 Chaldea 队伍时按编队方式检查或自动编队",
+        "doc": "识别开始任务或战斗开始按钮后，优先处理已启用的编队限制，再按当前助战和编队方式处理。",
         "recognition": {
             "type": "TemplateMatch",
             "param": {
+                "roi": [1020, 600, 260, 120],
                 "template": [
                     "battle/开始任务.png",
                     "battle/战斗开始.png"
@@ -271,13 +322,18 @@
             }
         },
         "next": [
+            "进本-限制编队需补齐",
+            "进本-限制编队直接开战",
+            "进本-已标记限制编队",
             "进本-助战兜底跳过编队",
             "进本-编队处理"
         ],
         "on_error": []
     },
     "进本-助战兜底跳过编队": {
-        "doc": "仅当前助战查找兜底时命中，跳过 Chaldea 手动检查、自动编队及身份采集，直接开始。2026-10-23日服MaaMCP实测：兜底后即使配置了无法读取的Chaldea来源，也可经此节点进入进本-实际点击队伍确认；不能改回进本-点击队伍确认，否则会重新采集编队。",
+        "pre_delay": 0,
+        "post_delay": 0,
+        "doc": "仅当前助战查找兜底时命中，绕过 Chaldea 手动检查和自动编队。原生会话接入茶壶校验和实际编队采集，再点击开始。",
         "recognition": {
             "type": "Custom",
             "param": {
@@ -300,6 +356,8 @@
         "on_error": []
     },
     "进本-编队处理": {
+        "pre_delay": 0,
+        "post_delay": 0,
         "doc": "编队处理调度。默认保持原流程直接点击开始；使用 Chaldea 队伍时由编队方式覆盖为手动检查或自动编队",
         "next": [
             "进本-点击队伍确认"
@@ -307,6 +365,8 @@
         "on_error": []
     },
     "进本-点击队伍确认": {
+        "pre_delay": 0,
+        "post_delay": 0,
         "doc": "编队完成后的汇合点。默认保持直接开始；仅原生会话在 Context 内改为先采集初始编队，Chaldea 各完成分支仍汇合于此。",
         "next": [
             "进本-实际点击队伍确认"
@@ -318,6 +378,7 @@
         "recognition": {
             "type": "TemplateMatch",
             "param": {
+                "roi": [1020, 600, 260, 120],
                 "template": [
                     "battle/开始任务.png",
                     "battle/战斗开始.png"
@@ -333,6 +394,7 @@
         },
         "post_delay": 1000,
         "next": [
+            "全局-支援不存在",
             "[JumpBack]进本-断网重连",
             "特殊编队-编成条件未满足",
             "进本-开始后弹窗检查",
@@ -341,15 +403,18 @@
         "on_error": []
     },
     "进本-开始后弹窗检查": {
-        "doc": "点击开始后优先识别编成条件拒绝并调用游戏自动编队恢复；其余告知弹窗关闭后继续等待。开始按钮消失后仍须确认战斗主界面，不能用 on_error 作为成功出口。",
+        "doc": "点击开始后，按当前编队限制设置判断是否允许关闭仅凭关闭按钮识别的弹窗，关闭后继续等待。开始按钮消失后仍须确认战斗主界面。",
         "recognition": {
-            "type": "TemplateMatch",
+            "type": "And",
             "param": {
-                "template": [
-                    "close_botton.png",
-                    "close.png"
+                "all_of": [
+                    "进本-可关闭未分类告知",
+                    {"recognition": {"type": "TemplateMatch", "param": {
+                        "template": ["close_botton.png", "close.png"],
+                        "threshold": 0.8
+                    }}}
                 ],
-                "threshold": 0.8
+                "box_index": 1
             }
         },
         "action": {
@@ -357,6 +422,7 @@
         },
         "post_delay": 500,
         "next": [
+            "全局-支援不存在",
             "[JumpBack]进本-断网重连",
             "特殊编队-编成条件未满足",
             "进本-开始后弹窗检查",
@@ -366,15 +432,17 @@
         "on_error": []
     },
     "进本-开始按钮已消失": {
-        "doc": "开始任务/战斗开始按钮不再出现, 视为已成功进入战斗加载。进入 进本-等待战斗主界面或剧情, 由其确认战斗主界面出现后才结束进本链",
+        "doc": "先查队伍确认按钮所在的右下角，局部未命中时在同帧全屏复核。两处都没有按钮才转入加载等待，仍须确认战斗主界面。",
         "recognition": {
-            "type": "TemplateMatch",
+            "type": "Or",
             "param": {
-                "template": [
-                    "battle/开始任务.png",
-                    "battle/战斗开始.png"
-                ],
-                "threshold": 0.8
+                "any_of": [
+                    "进本-队伍确认",
+                    {"recognition": {"type": "TemplateMatch", "param": {
+                        "template": ["battle/开始任务.png", "battle/战斗开始.png"],
+                        "threshold": 0.8
+                    }}}
+                ]
             }
         },
         "inverse": true,
@@ -385,14 +453,43 @@
         "on_error": []
     },
     "进本-等待战斗主界面或剧情": {
-        "doc": "开始按钮消失后等待战斗主界面；优先点击通信或下载断线弹窗的重试按钮，重连后回到当前等待，不重发开始动作。未知画面复用本场有限盲点预算处理剧情，预算用尽后仍检测重连及主界面，仍未出现则超时失败。",
+        "doc": "开始按钮消失后等待战斗主界面；优先点击通信或下载断线弹窗的重试按钮，重连后回到当前等待，不重发开始动作。未知画面复用本场有限盲点预算处理剧情，预算用尽后仍检测重连及主界面，仍未出现则超时失败。开启编队限制处理时也检查战斗教程的“前进”按钮。",
         "next": [
+            "全局-支援不存在",
             "[JumpBack]进本-断网重连",
+            "[JumpBack]进本-战斗教程前进",
             "进本-战斗主界面已出现",
+            "[JumpBack]跳过剧情-强制选项",
+            "[JumpBack]跳过剧情-灰色继续",
             "[JumpBack]进本-盲点跳过剧情"
         ],
-        "timeout": 60000,
+        "timeout": 300000,
         "on_error": []
+    },
+    "进本-战斗教程前进": {
+        "doc": "任务开启“自动处理编队限制情况”时，识别战斗教程右下角的“前进/次へ”按钮。优先匹配国服“前进”实图模板，未命中时识别完整按钮文字。点击后重新截图确认战斗界面。",
+        "recognition": {"type": "And", "param": {"all_of": [
+            "进本-编队限制已开启",
+            {"recognition": {"type": "Or", "param": {"any_of": [
+                {"recognition": {"type": "TemplateMatch", "param": {
+                    "roi": [1030, 635, 250, 85], "template": "battle/教程前进.png", "threshold": 0.9
+                }}},
+                {"sub_name": "base/进本流程/进本-战斗教程前进/OCR1", "recognition": {"type": "OCR", "param": {
+                    "roi": [1030, 635, 250, 85], "expected": ["^(?:前进|次へ)$"], "threshold": 0.8
+                }}}
+            ]}}}
+        ], "box_index": 1}},
+        "action": {"type": "Click"}, "post_delay": 700, "next": [], "on_error": []
+    },
+    "进本-断网重连按钮模板": {
+        "recognition": {
+            "type": "TemplateMatch",
+            "param": {
+                "template": "断网重连.png",
+                "roi": [650, 450, 430, 200],
+                "threshold": 0.85
+            }
+        }
     },
     "进本-断网重连": {
         "doc": "复用其他任务的断网重连模板（国服由cn资源覆盖）；下载服务器断线的日文‘やり直す’复用搓丸子网络的按钮OCR规则。仅识别右侧重试按钮并点击，通过JumpBack返回原检查或加载等待，不点击左侧结束，不消耗剧情盲点预算。",
@@ -400,16 +497,7 @@
             "type": "Or",
             "param": {
                 "any_of": [
-                    {
-                        "recognition": {
-                            "type": "TemplateMatch",
-                            "param": {
-                                "template": "断网重连.png",
-                                "roi": [650, 450, 430, 200],
-                                "threshold": 0.85
-                            }
-                        }
-                    },
+                    "进本-断网重连按钮模板",
                     {
                         "sub_name": "base/进本流程/进本-断网重连/OCR1",
                         "recognition": {
@@ -450,12 +538,15 @@
         "next": []
     },
     "进本-关闭告知弹窗": {
-        "doc": "共用弹窗入口：先识别特殊编队再识别普通告知。命中后通过标准Anchor绑定扩展分发，具体关闭/编成动作完成后回跳原阶段；不在此直接点击，避免吞掉编成拒绝提示。",
+        "doc": "共用弹窗入口先查具体的编队与攻略提示，再查普通告知。执行对应动作后回跳原阶段。",
         "recognition": {
             "type": "Or",
             "param": {
                 "any_of": [
+                    "进本-编成条件提示",
+                    "进本-攻略提示关闭",
                     "进本-特殊编队处理",
+                    "进本-自动编队确认",
                     "进本-普通告知弹窗关闭"
                 ]
             }
@@ -625,7 +716,8 @@
         "recognition": {
             "type": "TemplateMatch",
             "param": {
-                "template": "dungeon_enter.png"
+                "template": "dungeon_enter.png",
+                "roi": [540, 420, 600, 260]
             }
         },
         "action": {
@@ -646,6 +738,7 @@
             "type": "TemplateMatch",
             "param": {
                 "template": "开始.png",
+                "roi": [580, 450, 420, 200],
                 "threshold": 0.8
             }
         },
@@ -675,14 +768,19 @@
         "on_error": []
     },
     "进本-普通告知弹窗关闭": {
-        "doc": "普通告知弹窗的关闭动作，由共用弹窗入口判分后调用。",
+        "doc": "仅凭关闭按钮判断的告知弹窗。共用入口按当前编队限制设置许可后点击按钮。",
         "recognition": {
-            "type": "TemplateMatch",
+            "type": "And",
             "param": {
-                "template": [
-                    "close_botton.png"
+                "all_of": [
+                    "进本-可关闭未分类告知",
+                    {"recognition": {"type": "TemplateMatch", "param": {
+                        "roi": [240, 420, 800, 260],
+                        "template": "close_botton.png",
+                        "threshold": 0.8
+                    }}}
                 ],
-                "threshold": 0.8
+                "box_index": 1
             }
         },
         "action": {
@@ -695,7 +793,10 @@
     "进本-弹窗分发": {
         "doc": "普通告知与特殊编队共用入口的扩展分发；保留既有助战候选顺序及调用边界。",
         "next": [
+            "进本-编成条件提示",
+            "进本-攻略提示关闭",
             "进本-特殊编队处理",
+            "进本-自动编队确认",
             "进本-普通告知弹窗关闭"
         ],
         "timeout": 30000,

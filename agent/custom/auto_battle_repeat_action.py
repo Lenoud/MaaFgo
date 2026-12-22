@@ -5,11 +5,11 @@
 
 流程：
   第 1 场: 执行进本 → auto_battle → 结束战斗 → 作战成功(点下一步)
-           → 连续出击_继续(点继续按钮) → auto_battle (第 2 场)
-  第 2 场: auto_battle → 结束战斗 → 作战成功(点下一步)
-           → 连续出击_继续(点继续按钮) → auto_battle (第 3 场)
+           → 连续出击_继续(点继续按钮) → 下一场进本轮询
+  第 2 场: 进本轮询 → auto_battle → 结束战斗 → 作战成功(点下一步)
+           → 连续出击_继续(点继续按钮) → 下一场进本轮询
   ...
- 最后 1 场: auto_battle → 结束战斗 → 作战成功(点下一步)
+ 最后 1 场: 进本轮询 → auto_battle → 结束战斗 → 作战成功(点下一步)
            → 战斗结束关闭_不回主界面 → 战斗完成-回主界面
 
 节点参数（custom_action_param，JSON）示例：
@@ -41,13 +41,21 @@ from maa.custom_action import CustomAction
 
 import mfaalog
 from battle.runtime.formation_session import session_override, sessions
-from battle.runtime.bond_stop_state import bond_stops
+from battle.runtime.bond_stop_state import BOND_GOAL_REASONS, bond_stops
 from bond_stop_action import save_bond_stop
+from battle.data.chaldea_roster import rotation_enabled
 
 # pipeline 节点名
+_NODE_REPEAT = "原生自动战斗_多次入口"
+_NODE_TRIAL = "地狱的试炼-入口"
 _NODE_FIRST_BATTLE = "原生自动战斗_多次_第一场"
 _NODE_NEXT_BATTLE = "原生自动战斗_多次_下一场"
 _NODE_LAST_BATTLE = "原生自动战斗_多次_最后一场"
+_NODE_CONTINUOUS_ENTRY = "连续出击-进本轮询"
+_FIRST_SUPPORT_NODE = "进本-选择助战"
+_BATTLE_READY_NODE = "进本-战斗主界面已出现"
+_CONTINUOUS_FIRST_SUPPORT_READY_NODE = "连续出击-首个助战后进入战斗"
+_SUPPORT_NODES = {_FIRST_SUPPORT_NODE, "助战action", "Chaldea助战action"}
 
 # 安全上限
 _MAX_BATTLE_COUNT = 999
@@ -60,8 +68,12 @@ _DEFAULT_RESET_HIT_NODES = [
     "执行战斗结束_连续出击继续",
     "执行进本",
     "进本流程-超时重试",
+    "进本-限制编队需补齐",
+    "特殊编队-取消编队来源",
     "进本-盲点跳过剧情",
     "跳过剧情-点击跳过",
+    "跳过剧情-强制选项",
+    "跳过剧情-灰色继续",
     "结算推进_点击右上角",
     "结算推进_点击右上角_继续",
     "点击关卡",
@@ -71,6 +83,7 @@ _DEFAULT_RESET_HIT_NODES = [
     "特殊编队-打开自动编队",
     "特殊编队-限制提示关闭",
     "特殊编队-自动编成确认",
+    "特殊编队-自动编成后决定",
     "特殊编队-队伍决定",
     "剧情奖励-展示继续",
     "结算-羁绊升级继续"
@@ -93,26 +106,39 @@ class AutoBattleRepeatAction(CustomAction):
             mfaalog.error(f"[auto_battle_repeat] 会话中断: {exc}")
             return CustomAction.RunResult(success=False)
         finally:
+            rotation = bond_stops.rotation(root)
+            if rotation is not None and sessions.valid(root, token):
+                bond_stops.finish_rotation(root, rotation)
             sessions.finish(root, token)
 
     def _run_session(self, context, argv, root, token):
-        param = _load_param(argv.custom_action_param)
+        param = _load_param(argv.custom_action_param).copy()
+        entry_node = getattr(argv, "node_name", None)
+        same_quest = entry_node == _NODE_REPEAT and param.get("battle_entry_node") is None
 
         # 次数 option 通过当前入口的 attach 注入 battle_count（attach 与 action
         # 是不同字段, 不会被 "Chaldea导入" 等 option 对 action 的 override 覆盖）。
         # 优先级: custom_action_param > 节点 attach。
-        if "battle_count" not in param:
+        attach = {}
+        # 即使调用方已给出次数，也需要读取本任务的换人设置。
+        if "battle_count" not in param or entry_node == _NODE_TRIAL or same_quest:
             try:
-                entry_node = getattr(argv, "node_name", None) or "原生自动战斗_多次入口"
-                node_data = context.get_node_data(entry_node) or {}
+                node_data = context.get_node_data(entry_node or _NODE_REPEAT) or {}
                 attach = node_data.get("attach") or {}
-                if "battle_count" in attach:
+                if "battle_count" in attach and "battle_count" not in param:
                     param["battle_count"] = attach["battle_count"]
                     mfaalog.info(f"[auto_battle_repeat] battle_count 来自节点 attach: {attach['battle_count']}")
             except Exception as e:
-                mfaalog.warn(f"[auto_battle_repeat] 读取节点 attach 失败: {e}")
+                if entry_node == _NODE_TRIAL:
+                    raise ValueError("未能读取试炼方案和挑战次数，无法开始挑战。请重新选择「关卡」和方案后重试。") from e
+                if same_quest:
+                    raise ValueError("无法读取本次周回的配置。请重新确认挑战次数和「满羁绊自动换人」设置后重试。") from e
+                mfaalog.warning(f"[auto_battle_repeat] 读取节点 attach 失败: {e}")
 
         battle_count = _parse_battle_count(param)
+        presets = []
+        if entry_node == _NODE_TRIAL and "trial_presets" in attach:
+            presets = _trial_presets(attach["trial_presets"], battle_count)
         reset_hit_nodes = _parse_reset_hit_nodes(param)
         battle_entry = param.get("battle_entry_node")
         if battle_entry is not None and (not isinstance(battle_entry, str) or not battle_entry.strip()):
@@ -130,6 +156,24 @@ class AutoBattleRepeatAction(CustomAction):
         )
         if inner_param:
             mfaalog.info(f"[auto_battle_repeat] inner_param: {json.dumps(inner_param, ensure_ascii=False)[:200]}")
+
+        if same_quest:
+            if _configure_rotation(root, inner_param, battle_count, attach):
+                battle_override["羁绊换人-调整编队"] = {"attach": {"use_current_formation": True}}
+            if attach.get("bond_rotation_mode") in ("custom", "off"):
+                # 单场仍需加载原方案中的动作和策略，不能把任务显式覆盖误报为入口不支持。
+                battle_override.setdefault("原生自动战斗入口", {})["attach"] = {
+                    "native_bond_rotation_overridden": True,
+                }
+            # 仅在普通刷本的单场子任务禁用这两个顶层候选，避免每轮结算预取其 OCR。
+            # 礼装详情、奖励展示和羁绊仍沿用原顺序，主线、幕间等共享流程不受影响。
+            battle_override.update({
+                "剧情奖励-从者加入详情关闭": {"enabled": False},
+                "结算-已返回幕间列表": {"enabled": False},
+                # 单场和末场的“下一步”也沿用连续出击的延时，再识别具体结算页。
+                # 按钮区域的动效会让原来的静止检测一直等到 20 秒超时。
+                "作战成功_结束战斗": {"post_wait_freezes": 0, "post_delay": 500},
+            })
 
         success_count = 0
         last_error = ""
@@ -174,7 +218,27 @@ class AutoBattleRepeatAction(CustomAction):
                     "focus": {"Node.Action.Starting": f"当前第{current}场战斗。"},
                 },
             }
+            if presets:
+                preset = presets[i]
+                source = {"chaldea_import_source": str(preset)}
+                round_override.update(_build_battle_override(source))
+                for name in ("Chaldea助战action", "执行自动编队", "执行手动编队检查", "执行羁绊补齐自动编队"):
+                    round_override[name] = {"attach": source}
+                round_override[entry]["focus"]["Node.Action.Starting"] = (
+                    f"试炼第 {current}/{battle_count} 场，使用内置方案「{preset.stem}」。"
+                )
             try:
+                rotation = bond_stops.rotation(root)
+                if rotation is not None and not is_last:
+                    round_override.update(_rotation_settlement_override())
+                if rotation is not None and rotation.pending:
+                    round_override.update(_rotation_entry_override(context))
+                elif entry in (_NODE_NEXT_BATTLE, _NODE_LAST_BATTLE):
+                    round_override.update(_continuous_entry_override(context))
+                    if rotation is not None and rotation.completed:
+                        # 偶尔连续出击也会落到编队页，只核对本次周回已保存的阵容。
+                        round_override["进本-编队处理"] = {"next": ["执行手动编队检查"]}
+                        round_override["手动编队检查完成"] = {"next": ["进本-点击队伍确认"]}
                 detail = context.run_task(entry, pipeline_override=round_override)
             except Exception as e:
                 last_error = f"异常: {e}"
@@ -193,6 +257,8 @@ class AutoBattleRepeatAction(CustomAction):
                 break
 
             if detail.status.failed:
+                if rotation is not None and rotation.pending:
+                    mfaalog.error("未能完成羁绊处理，已停止周回。请按上方提示检查原关卡、助战、编队与羁绊上限后重试。")
                 last_error = f"pipeline 状态 failed (entry={detail.entry})"
                 mfaalog.error(f"[auto_battle_repeat] Battle {current} 失败: {last_error}")
                 break
@@ -210,11 +276,11 @@ class AutoBattleRepeatAction(CustomAction):
 
         stopped = save_bond_stop(context) if bond_stops.get(root) else None
         if stopped:
-            prefix = "条件达成停止" if stopped.reason == "bond_max" else "羁绊检查停止"
+            prefix = "条件达成停止" if stopped.reason in BOND_GOAL_REASONS else "羁绊检查停止"
             display_text = html.escape(f"{prefix}：{stopped.display()}（此前完成{success_count}场）")
             context.override_pipeline({"bbc弹窗信息输出": {
                 "focus": {"Node.Recognition.Starting": display_text}}})
-            return CustomAction.RunResult(success=stopped.reason == "bond_max")
+            return CustomAction.RunResult(success=stopped.reason in BOND_GOAL_REASONS)
         ok = success_count == battle_count
         mfaalog.info(
             f"[auto_battle_repeat] end ok={ok} "
@@ -248,6 +314,115 @@ class AutoBattleRepeatAction(CustomAction):
             })
 
         return CustomAction.RunResult(success=ok)
+
+
+def _configure_rotation(root, param, battle_count, attach) -> bool:
+    """仅同关原生次数入口调用。返回本任务换人时是否需要从游戏识别整队。"""
+    from auto_battle_action import _share_data_from_param
+    from mxu_bond_rotation import flame_slots, resolve_rotation_plan, with_party
+
+    flames = flame_slots(attach)
+    original = _share_data_from_param(param)
+    share = resolve_rotation_plan(attach, original)
+    settings = share.get("maaBondRotation") if share else None
+    rotate = rotation_enabled(settings)
+    if not rotate:
+        if attach.get("bond_rotation_mode") == "custom":
+            reason = "编队方案中没有候选从者" if attach.get("bond_rotation_source") == "plan" else "本任务未选择候选从者"
+            mfaalog.progress(f"{reason}，本次周回不换人。")
+        if not flames:
+            return False
+    bond_stops.start_rotation(root, with_party(share), flame_slots=flames)
+    actions = []
+    if flames:
+        actions.append("满羁绊自动喂梦火（" + "、".join(map(str, flames)) + "号位）")
+    if rotate:
+        actions.append("满羁绊自动换人")
+    message = "已启用" + "、".join(actions) + "。按号位优先喂梦火、其次换人。若仍有人符合停止条件，整队先停，不喂梦火、不换人。"
+    if battle_count == 1:
+        message += "本次只打 1 场，结算后不会重新进本。"
+    mfaalog.progress(message)
+    return not original or not original.get("team")
+
+
+def _rotation_settlement_override():
+    # 对齐“羁绊满时停止”的胜利交接时机，即使两个任务开关都关闭也能捕捉短暂的升级页。
+    return {
+        "结算-羁绊满停止": {"enabled": True},
+        "羁绊换人-退出连续出击": {"enabled": True},
+        "战斗_胜利": {"recognition": {"type": "Or", "param": {
+            "any_of": ["战斗_战后RESULT", "羁绊结算-页面", "羁绊结算-升级展示", "战斗_战利品弹窗"],
+        }}},
+    }
+
+
+def _support_node(context):
+    entry = context.get_node_data("进本流程") or {}
+    names = (edge if isinstance(edge, str) else edge["name"] for edge in entry.get("next", []))
+    return next((name for name in names if name in _SUPPORT_NODES), None)
+
+
+def _rotation_entry_override(context):
+    """只影响这一次重进。强制经过编队，随后回到茶壶、身份采集和确认的原路径。"""
+    support = _support_node(context)
+    if not support:
+        raise ValueError("无法确认本次换人应使用的助战方式。请在任务中重新选择「助战方式」后重试。")
+    wait = "羁绊换人-等待助战"
+    # 仅重置两个开始按钮的点击预算。苹果次数由原任务累计。
+    starts = ["进本-点击任务开始", "进本-编队提示-点击开始"]
+    _reset_hit_counts(context, starts)
+    return {
+        "执行进本": {"next": ["羁绊换人-重进原关卡"], "timeout": 30000, "on_error": []},
+        # 上次执行随右侧关卡滚动，任务开始沿用进本流程的识别区域。
+        "进本-点击上一次关卡": {"recognition": {"param": {"roi": [350, 35, 830, 685]}}},
+        "进本-点击任务开始": {"next": [wait], "max_hit": 3},
+        "进本-编队提示-点击开始": {"next": [wait], "max_hit": 3},
+        wait: {"anchor": {"羁绊换人助战": support}},
+        "进本-队伍确认": {"next": ["羁绊换人-调整编队"]},
+    }
+
+
+def _continuous_entry_override(context: Context) -> dict:
+    """仅在后续场次调整共享关卡节点，沿用当前任务选定的助战方式。"""
+    support = _support_node(context)
+    after_quest = ["连续出击-关卡后查弹窗"]
+    override = {
+        "执行进本": {"next": [_NODE_CONTINUOUS_ENTRY], "pre_delay": 0, "post_delay": 0},
+        "进本-点击任务开始": {"next": after_quest},
+        "进本-编队提示-点击开始": {"next": after_quest},
+        "进本-点击关卡-等待界面切换": {"next": after_quest},
+    }
+    if support:
+        override[_NODE_CONTINUOUS_ENTRY] = {"anchor": {"连续出击助战": support}}
+    if support == _FIRST_SUPPORT_NODE:
+        # 只接管首个助战点击后直达战斗的出口，保留重试、编队确认和弹窗的分支顺序。
+        first_support = context.get_node_data(_FIRST_SUPPORT_NODE) or {}
+        next_nodes = []
+        for edge in first_support.get("next", []):
+            if edge == _BATTLE_READY_NODE:
+                edge = _CONTINUOUS_FIRST_SUPPORT_READY_NODE
+            elif isinstance(edge, dict) and edge["name"] == _BATTLE_READY_NODE:
+                edge = {**edge, "name": _CONTINUOUS_FIRST_SUPPORT_READY_NODE}
+            next_nodes.append(edge)
+        override[_FIRST_SUPPORT_NODE] = {"next": next_nodes}
+        override[_CONTINUOUS_FIRST_SUPPORT_READY_NODE] = {
+            "recognition": {"type": "And", "param": {"all_of": [_BATTLE_READY_NODE]}},
+            "action": {"type": "Custom", "param": {"custom_action": "confirm_continuous_first_support"}},
+        }
+    for name in ("进本-点击上一次关卡", "进本-点击关卡", "进本-识别幕间强化界面"):
+        override[name] = {
+            "post_wait_freezes": 0,
+            "timeout": 30000,
+            "next": [
+                "[JumpBack]全局-战前吃体力",
+                "进本-编队提示-点击开始",
+                "进本-点击任务开始",
+                "进本-关闭告知弹窗",
+                "进本-点击关卡-等待界面切换",
+            ],
+            "on_error": [],
+        }
+    return override
 
 
 def _load_param(raw_param: object) -> dict:
@@ -292,7 +467,7 @@ def _parse_reset_hit_nodes(param: dict) -> list[str]:
     
     # 提供了但不是 list：使用默认列表（容错）
     if not isinstance(nodes, list):
-        mfaalog.warn(f"[auto_battle_repeat] reset_hit_nodes 应为 list，实际类型 {type(nodes)}，使用默认值")
+        mfaalog.warning(f"[auto_battle_repeat] reset_hit_nodes 应为 list，实际类型 {type(nodes)}，使用默认值")
         return _DEFAULT_RESET_HIT_NODES.copy()
     
     # 提供了空列表：尊重用户意图，不重置任何节点
@@ -303,7 +478,7 @@ def _parse_reset_hit_nodes(param: dict) -> list[str]:
     # 过滤出字符串元素（容错）
     valid_nodes = [n for n in nodes if isinstance(n, str) and n.strip()]
     if len(valid_nodes) != len(nodes):
-        mfaalog.warn(
+        mfaalog.warning(
             f"[auto_battle_repeat] reset_hit_nodes 中有非字符串元素，"
             f"已过滤（{len(nodes)} -> {len(valid_nodes)}）"
         )
@@ -325,6 +500,21 @@ def _reset_hit_counts(context: Context, node_names: list[str]) -> None:
         context.clear_hit_count(node_name)
     
     mfaalog.debug(f"[auto_battle_repeat] 已重置 {len(node_names)} 个节点的命中计数")
+
+
+def _trial_presets(names, battle_count):
+    """开战前检查整个序列，避免第一场结束才发现缺少第二份方案。"""
+    from chaldea import bundled_battle_preset_path
+
+    if not isinstance(names, list) or len(names) != battle_count:
+        raise ValueError("内置方案数量与挑战次数不一致，无法按顺序进本。请更新资源后重新选择「内置方案」。")
+    paths = []
+    for name in names:
+        path = bundled_battle_preset_path(name) if isinstance(name, str) else None
+        if path is None:
+            raise ValueError(f"找不到内置方案「{name}」，无法开始试炼。请更新资源后重新选择「内置方案」。")
+        paths.append(path)
+    return paths
 
 
 def _build_battle_override(inner_param: dict) -> dict:

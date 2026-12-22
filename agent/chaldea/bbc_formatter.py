@@ -72,6 +72,9 @@ def _candidate_assist_settings(team_data: dict) -> Optional[dict]:
         for key in ("equip1", "equip2", "equip3")) for member in members)
     supports = [(index, member) for index, member in enumerate(members)
                 if isinstance(member, dict) and member.get("supportType") in ("friend", "fixed", "npc")]
+    if any(member.get("svtId") and member.get("supportClassFilter") == "all" for _, member in supports):
+        raise ValueError("这份方案要求只在 ALL 栏查找助战，当前 BBC 转换无法保留这项要求。"
+                         "请将“战斗方式”改为“原生自动战斗（推荐）”，再导入这份方案。")
     has_grand_support = any(member.get("grandSvt") is True for _, member in supports)
     if not has_extension and not has_grand_support:
         return None
@@ -253,6 +256,12 @@ def _reject_special_skill_choices(delegate) -> None:
                          + "）；请使用原生自动战斗，不能忽略选项后转换。")
 
 
+def _reject_extra_turns(actions) -> None:
+    if isinstance(actions, list) and any(
+            isinstance(action, dict) and action.get("maaExtraTurns", []) != [] for action in actions):
+        raise ValueError("方案包含额外回合，BBC 导出无法保留按战斗轮次补伤害的安排。请在 MaaFGO 中使用原生自动战斗载入此方案。")
+
+
 def _reject_native_actor_guards(actions) -> None:
     """BBC positions cannot enforce original-instance identity after editing."""
     for index, action in enumerate(actions):
@@ -277,6 +286,8 @@ def _reject_native_card_order(actions) -> None:
         if not isinstance(cards, list):
             raise ValueError(f"actions[{index}].attacks：出卡必须是数组，不能忽略后导出 BBC")
         for card in cards:
+            if isinstance(card, dict) and card.get("anyServant", False) is not False:
+                raise ValueError(f"第 {index + 1} 个动作包含「任意从者」的出卡意图，BBC 无法按实战候选选卡。请在 MaaFGO 中使用原生自动战斗载入此方案。")
             if (not isinstance(card, dict) or card.get("isAuto") is True
                     or card.get("isTD") is not True
                     or "isAuto" in card and type(card["isAuto"]) is not bool):
@@ -297,6 +308,7 @@ def convert_actions_to_bbc_rounds(
     - 7-9: 从者2的技能1-3
     - 10-12: 御主技能1-3
     """
+    _reject_extra_turns(actions)
     _reject_special_skill_choices(delegate)
     _reject_native_actor_guards(actions)
     _reject_native_card_order(actions)
@@ -406,6 +418,7 @@ def chaldea_to_bbc(share_data: dict) -> dict:
         logger.error("[Chaldea] share_data 类型错误，期望 dict")
         return {}
 
+    _reject_extra_turns(share_data.get("actions"))
     advanced = share_data.get("maaAdvancedStrategy")
     if advanced is not None and (not isinstance(advanced, dict) or advanced):
         raise ValueError("BBC 无法等价执行 maaAdvancedStrategy 全局高级策略；请使用原生自动战斗，不能忽略策略后转换。")
@@ -420,6 +433,29 @@ def chaldea_to_bbc(share_data: dict) -> dict:
     if not isinstance(team_data, dict):
         logger.error("[Chaldea] team 字段类型错误")
         return {}
+
+    # The editor's isolated share-fetcher can load Chaldea without battle code.
+    try:
+        from ..battle.data.chaldea_roster import SUPPORT_STAR_MAP_FIELDS, is_empty_member
+    except ImportError:
+        from battle.data.chaldea_roster import SUPPORT_STAR_MAP_FIELDS, is_empty_member
+
+    team_data = dict(team_data)
+    for key in ("onFieldSvts", "backupSvts"):
+        if isinstance(team_data.get(key), list):
+            if any(isinstance(member, dict) and any(member.get(field) is not None for field in SUPPORT_STAR_MAP_FIELDS)
+                   for member in team_data[key]):
+                raise ValueError("这份方案设置了助战星图等级筛选，BBC 无法按星图分值选择助战。"
+                                 "请将‘战斗方式’改为‘原生自动战斗（推荐）’，再导入这份方案。")
+            # Keep explicit Grand support requests so the exporter can explain
+            # when they need an additional constraint to be representable in BBC.
+            team_data[key] = [
+                None if is_empty_member(member) and not (
+                    isinstance(member, dict) and member.get("grandSvt") is True
+                    and member.get("supportType") == "friend"
+                ) else member
+                for member in team_data[key]
+            ]
 
     formation = _convert_formation(team_data)
     mystic_code_id = formation.mystic_code.mystic_code_id

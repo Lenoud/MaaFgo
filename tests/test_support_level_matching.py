@@ -40,6 +40,20 @@ class SupportLevelMatchingTests(unittest.TestCase):
         image[y:y + h, x:x + w] = self.crop(name)
         return image
 
+    def test_windows_ocr_uses_bounded_cpu_session_and_reuses_it(self):
+        for cores, threads in ((2, 2), (16, 4)):
+            with self.subTest(cores=cores), \
+                    patch.object(support.SupportAction, "_ocr_sess", None), \
+                    patch.object(support.SupportAction, "_ocr_keys", None), \
+                    patch.object(support.sys, "platform", "win32"), \
+                    patch.object(support.os, "cpu_count", return_value=cores), \
+                    patch("utils.onnx_session.create_session") as create:
+                for _ in range(2):
+                    session, _keys = support.SupportAction._ocr_load()
+                    self.assertIs(session, create.return_value)
+                create.assert_called_once_with(support.OCR_REC_ONNX, intra_op_num_threads=threads,
+                                               allow_directml=False)
+
     def test_real_cn_and_jp_levels_keep_minimum_requirement(self):
         for name, level in (("cn_level_90.png", 90), ("cn_level_100.png", 100),
                             ("cn_level_120.png", 120), ("jp_level_120.png", 120)):
@@ -88,7 +102,6 @@ class SupportLevelMatchingTests(unittest.TestCase):
             "_match_np": True, "_tap": None, "_swipe": None,
         }.items():
             setattr(action, name, Mock(return_value=result))
-        action._is_connecting = Mock(return_value=False)
         return ctx, action
 
     def run_search(self, ctx, action):
@@ -101,7 +114,9 @@ class SupportLevelMatchingTests(unittest.TestCase):
 
     def test_attribute_display_continues_search_and_success_has_no_final_reminder(self):
         ctx, action = self.make_search()
-        action._shot_base.side_effect = [self.frame("cn_attack.png"), self.frame("cn_level_100.png")]
+        # 每次识别都连拍两帧复核；两次检测框相同，沿用首帧。
+        action._shot_base.side_effect = [self.frame("cn_attack.png"), self.frame("cn_attack.png"),
+                                         self.frame("cn_level_100.png"), self.frame("cn_level_100.png")]
         self.assertTrue(self.run_search(ctx, action).success)
         action._swipe.assert_called_once()
         self.assertEqual(ctx.entries, [])
@@ -131,7 +146,7 @@ class SupportLevelMatchingTests(unittest.TestCase):
                 if failed:
                     ctx.fail_entry = "助战兜底-选择首个助战"
                 self.assertEqual(self.run_search(ctx, action).success, not failed)
-                self.assertEqual(ctx.refreshes, 10)
+                self.assertEqual(ctx.refreshes, 5)
                 self.assertEqual(ctx.entries[-1], "助战兜底-选择首个助战")
                 self.assertEqual(len(self.level_warnings()), 2 if failed else 1)
 

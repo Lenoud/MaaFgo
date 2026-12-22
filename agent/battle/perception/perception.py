@@ -11,18 +11,22 @@
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
+import re
 from typing import List, Optional, Sequence, Tuple
 
 import mfaalog
 
 from ..core.enums import CardColor, Scene
-from ..core.models import (BattleState, CommandCard, Confidence, EnemyState,
-                           NpCard, ServantState, SkillState)
+from ..core.models import (OLGA_TARGETS, REGULAR_ENEMY_SLOTS, BattleState, CommandCard,
+                           Confidence, EnemyState, FaceCardFallback, NpCard, ServantState, SkillState)
+from ..core.policy import SkillPolicy
+from ..data.servant_identity import canonical_servant_id, servant_has_attack_np
 from . import config
 from .card_owner import CommandCardOwnerRecognizer
 from .composed_card import ComposedCardRecognizer
-from .frontline import FrontlineServantRecognizer
+from .frontline import FrontlineIdentity, FrontlineServantRecognizer
 
 
 def build(
@@ -31,12 +35,14 @@ def build(
     screenshot_id: str = "",
     *,
     frontline_servant_ids: Sequence[str | int | None] | None = None,
+    support_slot: int | None = None,
     owner_recognizer: CommandCardOwnerRecognizer | None = None,
     candidate_servant_ids: Sequence[str | int | None] | None = None,
     servant_recognizer: FrontlineServantRecognizer | None = None,
     composed_recognizer: ComposedCardRecognizer | None = None,
     enemy_slots: Sequence[int] | None = None,
     read_skill_cooldowns: bool = True,
+    use_verified_frontline: bool = False,
 ) -> BattleState:
     scene, sconf = _detect_scene(context, img)
 
@@ -53,10 +59,15 @@ def build(
         # together. Keep the injected legacy recognizer usable for callers that
         # explicitly request the portrait-only path.
         if owner_recognizer is None:
-            recognizer = composed_recognizer or ComposedCardRecognizer.default()
+            recognizer = composed_recognizer or ComposedCardRecognizer.for_context(context)
             roster = frontline_servant_ids if frontline_servant_ids is not None else (None, None, None)
             if callable(getattr(recognizer, "detect_all", None)):
-                faces, nps = recognizer.detect_all(img, roster)
+                options = {}
+                if any(candidate_servant_ids or ()) and not all(roster):
+                    options["candidate_servant_ids"] = candidate_servant_ids
+                if support_slot is not None:
+                    options["support_slot"] = support_slot
+                faces, nps = recognizer.detect_all(img, roster, **options)
             else:
                 faces, nps = recognizer.detect(img, roster), recognizer.detect_np(img, roster)
             composed_faces = {item.ui_slot: item for item in faces}
@@ -66,6 +77,7 @@ def build(
             blocked = _reco(context, config.FACE_BLOCKED_NODE.format(ui_slot=i), img)
             is_blocked = bool(blocked and blocked.hit)
             composed = composed_faces.get(i)
+            fallback = None
             if composed and composed.visual_present and composed.color is not None:
                 card = CommandCard(
                     i, composed.color, composed.owner_slot, composed.confidence,
@@ -75,10 +87,19 @@ def build(
                     owner_template=composed.matched_template,
                     owner_reason=composed.reason,
                 )
-            else:
+            elif composed is None:
                 card = _detect_card(context, img, i)
+            else:
+                # 识别器没有可比较的模板时也会返回默认 0 分。保留真实的零分候选。
+                template = composed.matched_template
+                fallback = FaceCardFallback(
+                    composed.best_score if template else None,
+                    composed.margin if template else None,
+                    template, composed.reason,
+                )
+                card = _detect_fallback_color(context, img, i, fallback)
             card_states.append(replace(
-                card, can_attack=not is_blocked,
+                card, can_attack=not is_blocked, fallback_match=fallback,
                 blocked_reason="sealed_or_cannot_act" if is_blocked else "",
             ))
         cards = tuple(card_states)
@@ -98,8 +119,10 @@ def build(
                 )
                 for card in cards
             )
+        cards = _read_crit_percents(context, img, cards)
         np_cards = tuple(c for c in (_detect_np(context, img, s, np_owners.get(s))
                                     for s in config.FRONTLINE_SLOTS) if c)
+        servants = _command_servants(frontline_servant_ids or (), cards, np_cards)
         for slot, detected in np_owners.items():
             if getattr(detected, "reason", "") == "np_glare_uncertain":
                 unknown.append(f"np[{slot}].presence:glare")
@@ -112,11 +135,22 @@ def build(
             if c.owner_slot is None:
                 unknown.append(f"card[{c.ui_slot}].owner_slot")
     elif scene is Scene.MAIN_BATTLE:
-        servants = _detect_servants(
-            context, img, candidate_servant_ids or frontline_servant_ids or (),
-            recognizer=servant_recognizer,
-            read_skill_cooldowns=read_skill_cooldowns,
-        )
+        if use_verified_frontline:
+            servants = tuple(
+                servant_state_from_identity(
+                    context, img, FrontlineIdentity(slot, sid, Confidence(1.0, "formation:position")),
+                    read_skill_cooldowns=read_skill_cooldowns,
+                )
+                for slot, raw_id in enumerate(frontline_servant_ids or (), 1)
+                if (sid := canonical_servant_id(raw_id)) is not None
+            )
+        else:
+            servants = _detect_servants(
+                context, img, (candidate_servant_ids if candidate_servant_ids is not None
+                               else frontline_servant_ids or ()),
+                recognizer=servant_recognizer,
+                read_skill_cooldowns=read_skill_cooldowns,
+            )
         for servant in servants:
             for index, skill in enumerate(servant.skills, start=1):
                 if skill.available is None:
@@ -132,9 +166,10 @@ def build(
         # 换人界面：检测从者技能状态无意义，只识别场景即可
         pass
 
-    # 结算、换人和动画中没有可操作的敌人；不要把报酬/弹窗文字送进敌人 OCR。
+    # 空槽位列表表示跳过敌方识别；结算、换人和动画也无需识别敌人。
     enemies = (_detect_enemies(context, img, slots=enemy_slots)
-               if scene in (Scene.MAIN_BATTLE, Scene.COMMAND_SELECTION) else ())
+               if (enemy_slots is None or enemy_slots)
+               and scene in (Scene.MAIN_BATTLE, Scene.COMMAND_SELECTION) else ())
 
     return BattleState(
         scene=scene,
@@ -149,27 +184,178 @@ def build(
     )
 
 
+def read_enemy_target(context, img, state: BattleState, slot: int) -> BattleState:
+    """在当前战斗主界面截图上补读指定敌人的存活和选中状态。"""
+    return replace(state, enemies=_detect_enemies(context, img, slots=(slot,)))
+
+
+def observe_enemy_target(context, img, slot: int, min_scene_confidence: float) -> BattleState:
+    """选敌轮询只接受可信的主界面。换人菜单下可能仍能看到攻击钮。"""
+    unknown = BattleState(Scene.UNKNOWN, Confidence(0.0), (), (), ())
+    if img is None:
+        return unknown
+    main = _reco(context, config.SCENE_NODES["main_battle"], img)
+    if not (main and main.hit):
+        return unknown
+    score = getattr(getattr(main, "best_result", None), "score", None)
+    confidence = Confidence(float(score or 0.0), "scene")
+    if not confidence.passes(min_scene_confidence):
+        return unknown
+    for node in (config.SCENE_NODES["command_selection"], config.ORDER_CHANGE_CLOSE_NODE):
+        overlay = _reco(context, node, img)
+        if overlay and overlay.hit:
+            return unknown
+    return BattleState(Scene.MAIN_BATTLE, confidence, (), (), _detect_enemies(context, img, slots=(slot,)))
+
+
+def _command_servants(frontline_ids, cards, np_cards):
+    """Expose current identities for fill decisions without reading skill CD.
+
+    The runtime roster already follows confirmed swaps and retirements. Current
+    card evidence may complete a missing identity, but never silently replace a
+    conflicting roster entry. Duplicate IDs keep their separate front slots.
+    """
+    out = []
+    unknown_skills = (SkillState(None, Confidence(0.0, "command:identity_only")),) * 3
+    for slot in config.FRONTLINE_SLOTS:
+        expected = canonical_servant_id(frontline_ids[slot - 1]) if slot <= len(frontline_ids) else None
+        observations = [(card.owner_servant_id, card.owner_confidence) for card in cards if card.owner_slot == slot]
+        observations.extend((card.owner_servant_id, card.owner_confidence) for card in np_cards if card.servant_slot == slot)
+        seen = {sid for raw, _ in observations if (sid := canonical_servant_id(raw)) is not None}
+        if len(seen) > 1 or expected and seen and seen != {expected}:
+            continue
+        confirmed = {sid for raw, confidence in observations
+                     if confidence.passes(config.MIN_CARD_CONFIDENCE)
+                     and (sid := canonical_servant_id(raw)) is not None}
+        sid = expected or next(iter(confirmed), None)
+        if sid is not None:
+            out.append(ServantState(slot, unknown_skills, Confidence(1.0, "command:current_identity"),
+                                    sid, has_attack_np=servant_has_attack_np(sid)))
+    return tuple(out)
+
+
 def _reco(context, node: str, img):
     """跑一个识别节点，返回 RecognitionDetail 或 None。"""
     return context.run_recognition(node, img)
 
 
-def detect_scene(context, img, *, check_order_change: bool = True) -> Scene:
-    """轻量版：只检测场景，不做卡牌/技能/敌人等完整感知。用于轮询等待。"""
-    scene, _ = _detect_scene(context, img, check_order_change=check_order_change)
+def occupied_frontline_slots(context, image) -> tuple[int, ...]:
+    """Locate the HUD gauges independently of the expected servants."""
+    node = "战斗_前排血条框"
+    occupied = []
+    for slot in config.FRONTLINE_SLOTS:
+        roi = [135 + 318 * (slot - 1), 632, 30, 63]
+        result = context.run_recognition(node, image, {node: {"recognition": {"param": {"roi": roi}}}})
+        if result and result.hit:
+            occupied.append(slot)
+    return tuple(occupied)
+
+
+def has_visible_np_row(context, image, slots=config.FRONTLINE_SLOTS) -> bool:
+    """Use the border as a cheap prerequisite for checking card contents."""
+    return all((result := _reco(context, config.NP_FRAME_NODE.format(servant_slot=slot), image))
+               and result.hit for slot in slots)
+
+
+def _confirmed_command_cards(state: BattleState, min_confidence=config.MIN_CARD_CONFIDENCE) -> bool:
+    if any(not card.available or not card.owner_servant_id or card.confidence.source != "composed_card"
+           or not card.confidence.passes(config.MIN_NP_CONFIDENCE) for card in state.np_cards):
+        return False
+    if any(not card.can_attack or card.color is CardColor.UNKNOWN or card.owner_slot is None
+           or not card.confidence.passes(min_confidence) for card in state.cards):
+        return False
+    return True
+
+
+def command_hand_signature(state: BattleState, colors, expected_np, profile):
+    """只有本帧的完整卡面证据可用于提前结束等待，差分不授予可用性。"""
+    if state.scene is not Scene.COMMAND_SELECTION or len(state.cards) != 5:
+        return None
+    if tuple(card.color for card in state.cards) != colors:
+        return None
+    if {card.servant_slot for card in state.np_cards} != expected_np:
+        return None
+    # 合成识别已检查分数及领先幅度。再独立核对文字和连续帧，不修改决策使用的原始置信度。
+    if not state.scene_confidence.passes(profile.min_scene_confidence):
+        return None
+    if any(c.confidence.source != "composed_card" or c.owner_reason != "identified" for c in state.cards):
+        return None
+    if not _confirmed_command_cards(state, profile.min_card_confidence):
+        return None
+    counts = Counter((card.owner_slot, card.color) for card in state.cards)
+    if any(counts[card.owner_slot, card.color] > 1 and card.crit_percent is None for card in state.cards):
+        return None
+    return (tuple((c.owner_slot, c.color, c.crit_percent) for c in state.cards),
+            tuple((c.servant_slot, c.owner_servant_id, c.color) for c in state.np_cards))
+
+
+def is_complete_command_hand(state: BattleState) -> bool:
+    """Confirm a fully displayed hand without inferring that an NP slot is empty."""
+    if state.scene is not Scene.COMMAND_SELECTION or len(state.cards) != 5 or len(state.np_cards) != 3:
+        return False
+    if not _confirmed_command_cards(state):
+        return False
+    counts = Counter((card.owner_slot, card.color) for card in state.cards)
+    # 未显示星形徽标可产生 0%，也可能仍未开始显示。会用暴击率比较的面卡有
+    # 正向的银白百分比证据才提前放行；其余情况等待展开结束后按原规则处理。
+    return all(counts[card.owner_slot, card.color] == 1 or (card.crit_percent or 0) > 0
+               for card in state.cards)
+
+
+def supports_local_victory(context) -> bool:
+    """仅普通全屏「下一步」可用局部模板。羁绊守卫等覆盖必须保留原识别条件。"""
+    getter = getattr(context, "get_node_data", None)
+    if not callable(getter):
+        return False
+    params = []
+    for name in (config.SCENE_NODES["victory"], config.LOCAL_VICTORY_NODE):
+        node = getter(name)
+        if not isinstance(node, dict) or not node.get("enabled", True) or node.get("inverse"):
+            return False
+        recognition = node.get("recognition") or {}
+        if not isinstance(recognition, dict) or recognition.get("type") != "TemplateMatch":
+            return False
+        param = recognition.get("param")
+        if not isinstance(param, dict) or not param.get("template"):
+            return False
+        params.append(param.copy())
+    full, local = params
+    # 除搜索范围外，模板、阈值和匹配方式必须一致。
+    return (full.pop("roi", [0, 0, 0, 0]) == [0, 0, 0, 0]
+            and local.pop("roi", None) is not None and full == local)
+
+
+def detect_scene(context, img, *, check_order_change: bool = True, local_victory: bool = False,
+                 only: tuple[Scene, ...] | None = None) -> Scene:
+    """操作后的定向等待按传入顺序查指定节点。未指定范围时保留完整场景判断。"""
+    if only is not None:
+        for scene in only:
+            result = _reco(context, config.SCENE_NODES[scene.value], img)
+            if result and result.hit:
+                return scene
+        return Scene.UNKNOWN
+    scene, _ = _detect_scene(context, img, check_order_change=check_order_change, local_victory=local_victory)
     return scene
 
 
-def _detect_scene(context, img, *, check_order_change: bool = True) -> Tuple[Scene, float]:
+def _detect_scene(context, img, *, check_order_change: bool = True,
+                  local_victory: bool = False) -> Tuple[Scene, float]:
     # 命中哪个场景节点就是哪个；都不命中 -> UNKNOWN
     for scene_key, node in config.SCENE_NODES.items():
         # 仅用于明确不等待换人的轮询；完整感知/首次接管保留换人识别。
         if scene_key == "order_change" and not check_order_change:
             continue
+        if scene_key == "victory" and local_victory:
+            node = config.LOCAL_VICTORY_NODE
         r = _reco(context, node, img)
         if r and r.hit:
             score = getattr(getattr(r, "best_result", None), "score", 1.0) or 1.0
             return Scene(scene_key), float(score)
+    # 完成最后一战后可能直接给出整屏“任务完成／获得报酬”，没有“下一步”按钮。
+    # 不识别会让战斗循环在未知画面空转到超时；按胜利交回调度，由各任务结算节点推进。
+    r = _reco(context, "战斗_任务完成", img)
+    if r and r.hit:
+        return Scene.VICTORY, 1.0
     return Scene.UNKNOWN, 0.0
 
 
@@ -183,6 +369,18 @@ _CARD_TEXT_MAP = {
     "quick": CardColor.QUICK,
 }
 
+def _detect_fallback_color(context, img, ui_slot: int, match: FaceCardFallback) -> CommandCard:
+    detail = (f"[FaceCardFallback] slot={ui_slot} score={match.score} margin={match.margin} "
+              f"template={match.template or '-'} reason={match.reason}")
+    try:
+        card = _detect_card(context, img, ui_slot)
+    except Exception as exc:
+        mfaalog.diagnostic(f"{detail} ocr_error={type(exc).__name__}")
+        raise
+    mfaalog.diagnostic(f"{detail} ocr_color={card.color.value} ocr_confidence={card.confidence.value}")
+    return card
+
+
 def _detect_card(context, img, ui_slot: int) -> CommandCard:
     # 国服卡牌文字为中文，日服为英文；只接受完整卡色词，不猜测 OCR 噪声。
     node = config.CARD_NODE.format(ui_slot=ui_slot)
@@ -195,6 +393,52 @@ def _detect_card(context, img, ui_slot: int) -> CommandCard:
     if color is None:
         return CommandCard(ui_slot, CardColor.UNKNOWN, None, Confidence(0.0, "ocr"))
     return CommandCard(ui_slot, color, owner_slot=None, confidence=Confidence(float(score), "ocr"))
+
+
+def _read_crit_percents(context, img, cards: Tuple[CommandCard, ...]) -> Tuple[CommandCard, ...]:
+    # 暴击率仅用于同一前排从者的同色面卡，省去其余卡牌的 OCR。
+    eligible = [card for card in cards if card.can_attack
+                and card.owner_slot is not None and card.color is not CardColor.UNKNOWN]
+    counts = Counter((card.owner_slot, card.owner_servant_id, card.color) for card in eligible)
+    percents = {
+        card.ui_slot: _detect_crit_percent(context, img, card.ui_slot) for card in eligible
+        if counts[card.owner_slot, card.owner_servant_id, card.color] > 1
+    }
+    return tuple(replace(card, crit_percent=percents[card.ui_slot])
+                 if card.ui_slot in percents else card for card in cards)
+
+
+def _detect_crit_percent(context, img, ui_slot: int) -> int | None:
+    star = config.FACE_CRIT_STAR_NODE
+    slot_x = config.FACE_CRIT_STAR_X[ui_slot - 1]
+    badge = context.run_recognition(star, img, {
+        star: {"recognition": {"param": {"roi": [slot_x - 30, 329, 61, 102]}}},
+    })
+    if badge is None:
+        return None
+    if not badge.hit:
+        return 0  # 0% 不显示星形徽标
+    if badge.best_result.score < .80:
+        return None
+    x, y, w, h = badge.box
+    x += w // 2 + 16
+    y += h // 2 - 28
+    width, height = 106, 47
+    strip = img[y:y + height, x:x + width]
+    low = strip.min(axis=2)
+    # 金色滚动数字即使恰好经过整十，也不能作为最终暴击率。
+    if ((low > 155) & (strip.max(axis=2) - low < 34)).sum() < 200:
+        return None
+
+    node = config.FACE_CRIT_PERCENT_NODE
+    result = context.run_recognition(node, img, {
+        node: {"recognition": {"param": {"roi": [x, y, width, height]}}},
+    })
+    if not result or not result.hit or not result.best_result:
+        return None
+    if not (match := re.fullmatch(r"([1-9]0|100)%", result.best_result.text)):
+        return None
+    return int(match[1])
 
 
 def _detect_np(context, img, servant_slot: int, owner=None) -> Optional[NpCard]:
@@ -213,6 +457,7 @@ def _detect_np(context, img, servant_slot: int, owner=None) -> Optional[NpCard]:
             owner_servant_id=owner.servant_id,
             owner_confidence=owner.confidence,
             owner_template=owner.matched_template,
+            color=getattr(owner, "color", None),
         )
     owner_matches = bool(owner and getattr(owner, "visual_present", True)
                          and owner.owner_slot == servant_slot
@@ -242,7 +487,43 @@ def _detect_np(context, img, servant_slot: int, owner=None) -> Optional[NpCard]:
 
 def _detect_enemies(context, img, *, slots: Sequence[int] | None = None) -> Tuple[EnemyState, ...]:
     out: List[EnemyState] = []
-    for slot in config.ENEMY_SLOTS:
+    # 常规点名不检查特殊阵型。确认职阶后只读指定部位，不把已消失的角映射到其他血条。
+    if slots is None or any(slot in OLGA_TARGETS for slot in slots):
+        crest = _reco(context, "战斗_奥尔加玛丽职阶", img)
+        if crest and crest.hit:
+            for slot, name in OLGA_TARGETS.items():
+                if slots is not None and slot not in slots:
+                    continue
+                gauge = _reco(context, f"战斗_{name}", img)
+                if gauge and gauge.hit:
+                    target = _reco(context, f"战斗_{name}_选中", img)
+                    out.append(EnemyState(slot, True, bool(target and target.hit),
+                                          Confidence(gauge.best_result.score, "hud")))
+            return tuple(out)
+        if slots is not None and all(slot in OLGA_TARGETS for slot in slots):
+            return ()
+
+    # 同帧查完两排再筛目标，即使目标所在排已空，也不能退回单排坐标。
+    double_row_scores = {}
+    for node in config.DOUBLE_ROW_ENEMY_GAUGE_NODES:
+        gauges = _reco(context, node, img)
+        if not gauges or not gauges.hit:
+            continue
+        for match in gauges.filtered_results:
+            mx, my, _, _ = match.box
+            for slot, (x, y) in zip(REGULAR_ENEMY_SLOTS, config.DOUBLE_ROW_ENEMY_GAUGE_POINTS):
+                if abs(mx - x) <= 5 and abs(my - y) <= 5:
+                    double_row_scores[slot] = max(double_row_scores.get(slot, 0.0), match.score)
+    if double_row_scores:
+        for slot in REGULAR_ENEMY_SLOTS:
+            if slot not in double_row_scores or (slots is not None and slot not in slots):
+                continue
+            target = _reco(context, config.DOUBLE_ROW_ENEMY_TARGET_NODE.format(slot=slot), img)
+            out.append(EnemyState(slot, True, bool(target and target.hit),
+                                  Confidence(double_row_scores[slot], "hud"), double_row=True))
+        return tuple(out)
+
+    for slot in config.SINGLE_ROW_ENEMY_SLOTS:
         if slots is not None and slot not in slots:
             continue
         alive_r = _reco(context, config.ENEMY_NODE.format(slot=slot), img)
@@ -288,11 +569,20 @@ def _detect_servants(context, img, candidate_servant_ids=(), *, recognizer=None,
                          f"crop_top={getattr(identity, 'visible_top', 35)} template={identity.matched_template}")
         if identity.servant_id is None:
             continue
-        slot = identity.slot
-        out.append(ServantState(slot, (_detect_servant_skills(context, img, slot) if read_skill_cooldowns
-                                     else _planned_skills()),
-                                identity.confidence, identity.servant_id))
+        out.append(servant_state_from_identity(
+            context, img, identity, read_skill_cooldowns=read_skill_cooldowns,
+        ))
     return tuple(out)
+
+
+def servant_state_from_identity(context, img, identity: FrontlineIdentity, *,
+                                read_skill_cooldowns: bool,
+                                skills: Tuple[SkillState, SkillState, SkillState] | None = None) -> ServantState:
+    if skills is None:
+        skills = (_detect_servant_skills(context, img, identity.slot)
+                  if read_skill_cooldowns else _planned_skills())
+    return ServantState(identity.slot, skills, identity.confidence, identity.servant_id,
+                        has_attack_np=servant_has_attack_np(identity.servant_id))
 
 
 def _planned_skills() -> Tuple[SkillState, SkillState, SkillState]:
@@ -300,13 +590,22 @@ def _planned_skills() -> Tuple[SkillState, SkillState, SkillState]:
     return (SkillState(True, Confidence(1.0, "plan:skip_cd")),) * 3
 
 
-def read_skill_cooldowns(context, img, state: BattleState) -> BattleState:
-    """阶段映射后按需补读同帧 CD，保留身份、空位和敌人识别结果。"""
+_UNREAD_SKILL = SkillState(None, Confidence(0.0, "policy:unread"))
+
+
+def read_skill_cooldowns(context, img, state: BattleState, *,
+                         auto_policy: SkillPolicy | None = None) -> BattleState:
+    """按最终前排顺序补读同帧 CD。阶段策略不传自动施法策略，仍读取所有技能。"""
     if state.scene is not Scene.MAIN_BATTLE:
         return state
-    servants = tuple(replace(servant, skills=_detect_servant_skills(context, img, servant.slot))
-                     for servant in state.servants)
-    master_skills = _detect_master_skills(context, img)
+    servants = []
+    selected = 0
+    for servant in state.servants:
+        skills = _detect_servant_skills(context, img, servant.slot, auto_policy=auto_policy, selected=selected)
+        servants.append(replace(servant, skills=skills))
+        selected += sum(skill.available is True for skill in skills)
+    # RuleDecider 在无固定回合时只生成从者技能。未读的技能保持原序号和未知状态。
+    master_skills = _detect_master_skills(context, img) if auto_policy is None else (_UNREAD_SKILL,) * 3
     unknown = [name for name in state.unknown_fields
                if not (name.startswith(("servant[", "master_skill[")) and name.endswith(".available"))]
     for servant in servants:
@@ -314,13 +613,17 @@ def read_skill_cooldowns(context, img, state: BattleState) -> BattleState:
                        for index, skill in enumerate(servant.skills, 1) if skill.available is None)
     unknown.extend(f"master_skill[{index}].available"
                    for index, skill in enumerate(master_skills, 1) if skill.available is None)
-    return replace(state, servants=servants, master_skills=master_skills,
+    return replace(state, servants=tuple(servants), master_skills=master_skills,
                    unknown_fields=tuple(unknown))
 
 
-def _detect_servant_skills(context, img, slot: int) -> Tuple[SkillState, SkillState, SkillState]:
+def _detect_servant_skills(context, img, slot: int, *, auto_policy: SkillPolicy | None = None,
+                           selected: int = 0) -> Tuple[SkillState, SkillState, SkillState]:
     skills: List[SkillState] = []
     for idx in range(1, 4):
+        if auto_policy is not None and not auto_policy.allows_auto_skill(slot, idx, selected):
+            skills.append(_UNREAD_SKILL)
+            continue
         cd_node = config.SERVANT_SKILL_CD_NODE.format(servant_slot=slot, skill_index=idx)
         cd_result = _reco(context, cd_node, img)
         if cd_result and cd_result.hit:
@@ -328,6 +631,7 @@ def _detect_servant_skills(context, img, slot: int) -> Tuple[SkillState, SkillSt
             skills.append(SkillState(False, Confidence(float(score), "template:cd")))
         else:
             skills.append(SkillState(True, Confidence(1.0, "template:no_cd")))
+            selected += 1
     return tuple(skills)
 
 

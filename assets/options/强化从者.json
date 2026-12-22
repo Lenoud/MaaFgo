@@ -3,6 +3,7 @@
         "强化从者-整理礼物盒循环": {
             "type": "select",
             "label": "自动从礼物盒获取经验",
+            "description": "开启后优先使用背包里的经验卡，用完才按礼物盒设置补领。未领到经验卡时结束当前从者的强化。",
             "default": "off",
             "cases": [
                 {
@@ -32,6 +33,45 @@
                 }
             ]
         },
+        "强化从者-经验加成": {
+            "type": "switch",
+            "label": "获得EXP 2倍及以上",
+            "description": "目标从者头像显示「获得EXP 2倍」「获得EXP 3倍」等活动字样时开启。每次下滑前会多看几帧，等待闪烁字样出现。",
+            "default_case": "No",
+            "cases": [
+                {
+                    "name": "Yes",
+                    "label": "开启",
+                    "pipeline_override": {
+                        "执行强化从者": {
+                            "attach": {
+                                "exp_bonus": true
+                            }
+                        },
+                        "强化从者-图标大小检测": {
+                            "recognition": {
+                                "param": {
+                                    "template": [
+                                        "整理礼物盒/图标缩放按钮小.png"
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "No",
+                    "label": "关闭",
+                    "pipeline_override": {
+                        "执行强化从者": {
+                            "attach": {
+                                "exp_bonus": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
         "强化从者-选择方式": {
             "type": "select",
             "label": "从者选择方式",
@@ -41,23 +81,122 @@
                     "name": "link",
                     "label": "星级/职介/从者名联动选择",
                     "option": [
-                        "强化从者-星级"
+                        "强化从者-星级",
+                        "强化从者-经验加成",
+                        "强化从者-整理礼物盒循环"
                     ]
                 },
                 {
                     "name": "all",
                     "label": "搜索全从者",
                     "option": [
-                        "强化从者-全从者列表"
+                        "强化从者-全从者列表",
+                        "强化从者-经验加成",
+                        "强化从者-整理礼物盒循环"
                     ]
+                },
+                {
+                    "name": "current",
+                    "label": "当前界面已选从者",
+                    "option": [
+                        "强化从者-当前从者目标等级"
+                    ],
+                    "pipeline_override": {
+                        "执行强化从者": {
+                            "attach": {
+                                "use_current_servant": true
+                            }
+                        }
+                    }
                 }
             ]
+        },
+        "强化从者-当前从者目标等级": {
+            "type": "input",
+            "label": "目标等级",
+            "description": "在游戏中打开「从者强化」并选中要升级的从者。任务会自动清空预选素材。",
+            "inputs": [
+                {
+                    "name": "current_target_level",
+                    "label": "目标等级（1-120）",
+                    "default": "90",
+                    "pipeline_type": "int",
+                    "verify": "^(?:[1-9][0-9]?|1[01][0-9]|120)$"
+                }
+            ],
+            "pipeline_override": {
+                "执行强化从者": {
+                    "attach": {
+                        "target_level": "{current_target_level}"
+                    }
+                }
+            }
         },
         "强化从者-全从者列表": {
             "type": "select",
             "label": "从者",
             "default": "482. 代达罗斯（5星·狂）",
             "cases": [
+                {
+                    "name": "489. 天草四郎〔圣诞〕（4星·术）",
+                    "label": "489. 天草四郎〔圣诞〕（4星·术）",
+                    "option": [
+                        "强化从者-目标-506100"
+                    ],
+                    "pipeline_override": {
+                        "执行强化从者": {
+                            "attach": {
+                                "servant_id": "506100"
+                            }
+                        },
+                        "强化从者-筛选职介": {
+                            "recognition": {
+                                "param": {
+                                    "template": "强化从者/职介-魔术师.png"
+                                }
+                            }
+                        },
+                        "强化从者-筛选星级": {
+                            "recognition": {
+                                "param": {
+                                    "template": "整理礼物盒/4星未选中.png"
+                                }
+                            }
+                        }
+                    },
+                    "description": "已选从者：天草四郎〔圣诞〕\n\n<img src=\"resource/base/image/servant_face/f_5061000.png\" width=\"79\" height=\"79\" alt=\"天草四郎〔圣诞〕头像\" />",
+                    "icon": "resource/base/image/servant_face/f_5061000.png"
+                },
+                {
+                    "name": "488. 贞德·Alter·Santa（5星·枪）",
+                    "label": "488. 贞德·Alter·Santa（5星·枪）",
+                    "option": [
+                        "强化从者-目标-306500"
+                    ],
+                    "pipeline_override": {
+                        "执行强化从者": {
+                            "attach": {
+                                "servant_id": "306500"
+                            }
+                        },
+                        "强化从者-筛选职介": {
+                            "recognition": {
+                                "param": {
+                                    "template": "强化从者/职介-枪兵.png"
+                                }
+                            }
+                        },
+                        "强化从者-筛选星级": {
+                            "recognition": {
+                                "param": {
+                                    "template": "整理礼物盒/5星未选中.png"
+                                }
+                            }
+                        }
+                    },
+                    "description": "已选从者：贞德·Alter·Santa\n\n<img src=\"resource/base/image/servant_face/f_3065000.png\" width=\"79\" height=\"79\" alt=\"贞德·Alter·Santa头像\" />",
+                    "icon": "resource/base/image/servant_face/f_3065000.png"
+                },
                 {
                     "name": "482. 代达罗斯（5星·狂）",
                     "label": "482. 代达罗斯（5星·狂）",
@@ -14192,6 +14331,7 @@
             "type": "select",
             "label": "星级",
             "default": "5",
+            "default_case": "5",
             "cases": [
                 {
                     "name": "0",
@@ -19139,6 +19279,36 @@
             "label": "从者",
             "default": "477. 比肖内",
             "cases": [
+                {
+                    "name": "489. 天草四郎〔圣诞〕",
+                    "label": "489. 天草四郎〔圣诞〕",
+                    "option": [
+                        "强化从者-目标-506100"
+                    ],
+                    "pipeline_override": {
+                        "执行强化从者": {
+                            "attach": {
+                                "servant_id": "506100"
+                            }
+                        },
+                        "强化从者-筛选职介": {
+                            "recognition": {
+                                "param": {
+                                    "template": "强化从者/职介-魔术师.png"
+                                }
+                            }
+                        },
+                        "强化从者-筛选星级": {
+                            "recognition": {
+                                "param": {
+                                    "template": "整理礼物盒/4星未选中.png"
+                                }
+                            }
+                        }
+                    },
+                    "description": "已选从者：天草四郎〔圣诞〕\n\n<img src=\"resource/base/image/servant_face/f_5061000.png\" width=\"79\" height=\"79\" alt=\"天草四郎〔圣诞〕头像\" />",
+                    "icon": "resource/base/image/servant_face/f_5061000.png"
+                },
                 {
                     "name": "477. 比肖内",
                     "label": "477. 比肖内",
@@ -26968,6 +27138,36 @@
             "label": "从者",
             "default": "465. 得墨忒耳",
             "cases": [
+                {
+                    "name": "488. 贞德·Alter·Santa",
+                    "label": "488. 贞德·Alter·Santa",
+                    "option": [
+                        "强化从者-目标-306500"
+                    ],
+                    "pipeline_override": {
+                        "执行强化从者": {
+                            "attach": {
+                                "servant_id": "306500"
+                            }
+                        },
+                        "强化从者-筛选职介": {
+                            "recognition": {
+                                "param": {
+                                    "template": "强化从者/职介-枪兵.png"
+                                }
+                            }
+                        },
+                        "强化从者-筛选星级": {
+                            "recognition": {
+                                "param": {
+                                    "template": "整理礼物盒/5星未选中.png"
+                                }
+                            }
+                        }
+                    },
+                    "description": "已选从者：贞德·Alter·Santa\n\n<img src=\"resource/base/image/servant_face/f_3065000.png\" width=\"79\" height=\"79\" alt=\"贞德·Alter·Santa头像\" />",
+                    "icon": "resource/base/image/servant_face/f_3065000.png"
+                },
                 {
                     "name": "465. 得墨忒耳",
                     "label": "465. 得墨忒耳",
@@ -39496,6 +39696,50 @@
             },
             "description": "已选从者：代达罗斯\n\n<img src=\"resource/base/image/servant_face/f_7054000.png\" width=\"79\" height=\"79\" alt=\"代达罗斯头像\" />",
             "icon": "resource/base/image/servant_face/f_7054000.png"
+        },
+        "强化从者-目标-306500": {
+            "type": "input",
+            "label": "目标等级",
+            "inputs": [
+                {
+                    "name": "target_level_306500",
+                    "label": "目标等级（1-120，默认满破 90）",
+                    "default": "90",
+                    "pipeline_type": "int",
+                    "verify": "^(1[0-2][0-9]|[1-9][0-9]?)$"
+                }
+            ],
+            "pipeline_override": {
+                "执行强化从者": {
+                    "attach": {
+                        "target_level": "{target_level_306500}"
+                    }
+                }
+            },
+            "description": "已选从者：贞德·Alter·Santa\n\n<img src=\"resource/base/image/servant_face/f_3065000.png\" width=\"79\" height=\"79\" alt=\"贞德·Alter·Santa头像\" />",
+            "icon": "resource/base/image/servant_face/f_3065000.png"
+        },
+        "强化从者-目标-506100": {
+            "type": "input",
+            "label": "目标等级",
+            "inputs": [
+                {
+                    "name": "target_level_506100",
+                    "label": "目标等级（1-120，默认满破 80）",
+                    "default": "80",
+                    "pipeline_type": "int",
+                    "verify": "^(1[0-2][0-9]|[1-9][0-9]?)$"
+                }
+            ],
+            "pipeline_override": {
+                "执行强化从者": {
+                    "attach": {
+                        "target_level": "{target_level_506100}"
+                    }
+                }
+            },
+            "description": "已选从者：天草四郎〔圣诞〕\n\n<img src=\"resource/base/image/servant_face/f_5061000.png\" width=\"79\" height=\"79\" alt=\"天草四郎〔圣诞〕头像\" />",
+            "icon": "resource/base/image/servant_face/f_5061000.png"
         }
     }
 }

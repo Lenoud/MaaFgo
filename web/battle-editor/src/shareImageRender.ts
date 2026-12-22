@@ -1,4 +1,6 @@
 import {apiPNG} from './api';
+import {turnCountText} from './turnSummary';
+import {isAnyServantArtworkUrl} from './anyServantArtwork';
 import type {Catalog,Json} from './model';
 import type {CardPreviewConfig} from './npCardRequest';
 import {SHARE_IMAGE_MAX_HEIGHT,SHARE_IMAGE_MAX_PIXELS,SHARE_IMAGE_WIDTH,shareImageModel} from './shareImageModel';
@@ -98,7 +100,7 @@ function attackCardHeight(ctx:CanvasRenderingContext2D,card:ShareAttack['cards']
  const textWidth=width-142;
  let h=linesHeight(ctx,card.label,textWidth,18,25,true)+6;
  if(card.person)h+=linesHeight(ctx,card.person.position,textWidth,12,18)+3+linesHeight(ctx,card.person.name,textWidth,18,24,true)+4;
- if(card.label==='宝具 NP')h+=linesHeight(ctx,card.name,textWidth,15,21);
+ if(card.anyServant||card.label==='宝具 NP')h+=linesHeight(ctx,card.name,textWidth,15,21);
  if(card.deckLabel)h+=linesHeight(ctx,card.deckLabel,textWidth,12,18)+4;
  return Math.max(166,18+h+12);
 }
@@ -197,11 +199,12 @@ function drawAttack(ctx:CanvasRenderingContext2D,assets:Map<string,Asset>,action
    box(ctx,left+8,top+8,24,24,card.automatic?COLOR.muted:tone,'',4);text(ctx,String(start+index+1),left+15,top+11,16,14,'#ffffff',20,true);
    if(card.automatic){text(ctx,'普通卡补齐',left+45,top+44,col-62,23,COLOR.muted,32,true);text(ctx,'按当前策略选择',left+45,top+91,col-62,16,COLOR.muted,23);}
    else{
-    image(ctx,assets,card.image??card.person?.image,left+12,top+36,104,118,card.label==='宝具 NP'?'NP':'卡','contain');
+    const isNP=card.label==='宝具 NP';
+    image(ctx,assets,card.image??card.person?.image,left+12,top+36,104,118,isNP?'NP':'卡','contain');
     const tx=left+130,tw=col-142;let ty=top+18;
     ty+=text(ctx,card.label,tx,ty,tw,18,tone,25,true)+6;
     if(card.person){ty+=text(ctx,card.person.position,tx,ty,tw,12,COLOR.muted,18)+3;ty+=text(ctx,card.person.name,tx,ty,tw,18,COLOR.ink,24,true)+4;}
-    if(card.label==='宝具 NP')ty+=text(ctx,card.name,tx,ty,tw,15,COLOR.muted,21);
+    if(card.anyServant||isNP)ty+=text(ctx,card.name,tx,ty,tw,15,COLOR.muted,21);
     if(card.deckLabel)text(ctx,card.deckLabel,tx,ty+4,tw,12,COLOR.muted,18);
    }
   });
@@ -218,7 +221,7 @@ async function loadAssets(urls:string[],signal?:AbortSignal):Promise<{assets:Map
  async function worker(){while(pointer<urls.length){abort(signal);const source=urls[pointer++];const controller=new AbortController(),cancel=()=>controller.abort();signal?.addEventListener('abort',cancel,{once:true});const timer=setTimeout(cancel,15000);
   try{
    const url=new URL(source,window.location.href);
-   if(url.origin!==window.location.origin||url.username||url.password||(!/^\/(?:media\/|api\/(?:np-card|command-card)\?)/.test(url.pathname+url.search)&&url.href!==BRAND_ICON))throw new Error('非本地图标');
+   if(url.origin!==window.location.origin||url.username||url.password||(!/^\/(?:media\/|api\/(?:np-card|command-card)\?)/.test(url.pathname+url.search)&&url.href!==BRAND_ICON&&!isAnyServantArtworkUrl(url.href)))throw new Error('非本地图标');
    let blob:Blob;
    if(url.pathname.startsWith('/api/'))blob=(await apiPNG(url.pathname+url.search,controller.signal)).blob;
    else{const response=await fetch(url.pathname+url.search,{credentials:'same-origin',signal:controller.signal});if(!response.ok)throw new Error('图标加载失败');blob=await response.blob();}
@@ -253,7 +256,8 @@ export async function renderShareImage(options:ShareImageOptions):Promise<Render
   ctx.fillStyle=COLOR.deep;ctx.fillRect(PAD,top,6,geometry.header);
   text(ctx,'MAAFGO  ·  PARTY & BATTLE PLAN',PAD+26,top+20,CONTENT-280,14,COLOR.blue,20,true);
   const titleH=text(ctx,model.title,PAD+26,top+52,CONTENT-280,36,COLOR.ink,48,true);
-  text(ctx,`${model.turns.length} 回合  ·  ${model.actions} 条动作  ·  COST ${model.cost}`,PAD+26,top+62+titleH,CONTENT-280,17,COLOR.muted,24);
+  const extras=model.turns.filter(turn=>turn.extra).length;
+  text(ctx,`${turnCountText(model.turns.length-extras,extras)}  ·  ${model.actions} 条动作  ·  COST ${model.cost}`,PAD+26,top+62+titleH,CONTENT-280,17,COLOR.muted,24);
   text(ctx,`${model.state}${model.warnings?` · ${model.warnings} 项提醒`:''}`,PAD+26,top+94+titleH,CONTENT-280,17,model.blocking?COLOR.error:options.validation?.valid?COLOR.blue:COLOR.amber,24,true);
   const anchorSize=matrixSize(options.encoded.anchor);drawMatrix(ctx,options.encoded.anchor,W-PAD-230+Math.floor((204-anchorSize)/2),top+16);
   text(ctx,'MaaFGO 分享图 v1',W-PAD-230,top+20+anchorSize,204,13,COLOR.muted,20,true);
@@ -267,8 +271,12 @@ export async function renderShareImage(options:ShareImageOptions):Promise<Render
   model.mystic.skills.slice(0,3).forEach((skill,index)=>{const x=PAD+622+index*154;image(ctx,assets,skill.icon,x,top+18,40,40,String(skill.number),'contain');text(ctx,skill.name,x,top+65,140,14,COLOR.ink,20);});top+=geometry.mystic+28;
   if(!model.turns.length){box(ctx,PAD,top,CONTENT,80,COLOR.paper,COLOR.line,10);text(ctx,'未设置回合逻辑 · 全程使用通用自动战斗',PAD+24,top+25,CONTENT-48,21,COLOR.muted,30);top+=100;}
   model.turns.forEach((turn,index)=>{
-   const h=geometry.turns[index];box(ctx,PAD,top,CONTENT,h,COLOR.paper,COLOR.line,10);box(ctx,PAD+20,top+17,46,40,COLOR.deep,'',6);text(ctx,String(turn.number).padStart(2,'0'),PAD+28,top+24,34,20,'#ffffff',28,true);
-   text(ctx,`第 ${turn.number} 回合`,PAD+82,top+22,500,25,COLOR.deep,34,true);text(ctx,'固定回合计划',W-PAD-170,top+28,145,14,COLOR.muted,20);
+   const h=geometry.turns[index],accent=turn.extra?COLOR.amber:COLOR.deep;
+   box(ctx,PAD,top,CONTENT,h,COLOR.paper,COLOR.line,10);
+   box(ctx,PAD+20,top+17,46,40,accent,'',6);text(ctx,turn.extra?' ↳':String(turn.number).padStart(2,'0'),PAD+28,top+24,34,20,'#ffffff',28,true);
+   text(ctx,`第 ${turn.number} 回合`+(turn.extra?` · 额外回合 ${turn.extra}`:''),PAD+82,top+22,460,25,accent,34,true);
+   const condition=turn.extra?(model.turns[index+1]?.extra?'未换轮时执行，换轮即跳过':'未换轮时执行，此后仍未换轮则只出普通卡'):'固定回合计划';
+   text(ctx,condition,W-PAD-(turn.extra?335:170),top+28,turn.extra?310:145,14,turn.extra?accent:COLOR.muted,20);
    let actionY=top+74;
    turn.actions.forEach((action,ordinal)=>{const height=actionHeight(ctx,action);if(action.kind==='attack')drawAttack(ctx,assets,action,PAD,actionY,CONTENT);else drawSkill(ctx,assets,action,PAD,actionY,CONTENT,height,ordinal);actionY+=height;});
    if(turn.implicitEnd)text(ctx,'本回合未指定攻击组，结束时由默认策略补卡。',PAD+26,actionY+8,CONTENT-52,15,COLOR.amber,22);

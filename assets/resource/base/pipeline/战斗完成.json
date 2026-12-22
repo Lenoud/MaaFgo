@@ -23,6 +23,7 @@
             "type": "TemplateMatch",
             "param": {
                 "template": "battle/下一步.png",
+                "roi": [920, 580, 340, 120],
                 "threshold": 0.8
             }
         },
@@ -32,6 +33,8 @@
         "next": [
             "好友申请界面",
             "关闭连续出击",
+            "[JumpBack]跳过剧情-强制选项",
+            "[JumpBack]跳过剧情-灰色继续",
             "跳过剧情-点击跳过",
             "战斗结束-主界面"
         ]

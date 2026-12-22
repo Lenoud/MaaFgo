@@ -41,7 +41,8 @@
                 "sell4": false,
                 "sell5": false,
                 "sell_wz": false,
-                "levelup": false
+                "levelup": false,
+                "recommended_materials": false
               }
             }
           },
@@ -56,7 +57,7 @@
     "搓丸子-自动搓丸子": {
       "type": "select",
       "label": "自动搓丸子",
-      "default": "on",
+      "default": "off",
       "cases": [
         {
           "name": "off",
@@ -82,10 +83,14 @@
           "option": [
             "搓丸子-丸子星级",
             "搓丸子-额外材料",
+            "搓丸子-推荐素材",
+            "搓丸子-礼装强化批次上限",
+            "搓丸子-礼装强化QP上限",
             "搓丸子-成品入库"
           ]
         }
-      ]
+      ],
+      "default_case": "off"
     },
     "搓丸子-丸子星级": {
       "type": "select",
@@ -171,7 +176,79 @@
           }
         }
       ],
-      "description": "作为强化素材的礼装会被消耗；3星和4星互不连带。锁定、标记及保留目标不作为素材。"
+      "description": "作为强化素材的礼装会被消耗。3星和4星可独立选择。逐张选取会跳过锁定、标记和保留目标中的礼装。"
+    },
+    "搓丸子-推荐素材": {
+      "type": "select",
+      "label": "满破后使用推荐素材",
+      "default": "off",
+      "cases": [
+        {
+          "name": "off",
+          "label": "不启用",
+          "pipeline_override": {
+            "执行搓丸子": {
+              "attach": {
+                "recommended_materials": false
+              }
+            }
+          }
+        },
+        {
+          "name": "on",
+          "label": "启用",
+          "pipeline_override": {
+            "执行搓丸子": {
+              "attach": {
+                "recommended_materials": true
+              }
+            }
+          }
+        }
+      ],
+      "description": "请先锁定要保留的礼装，包括仅做过标记的礼装。\n\n在游戏「概念礼装强化」点「推荐选择」，只选「通常」「★1」「★2」「未强化」。若只差「通常」，任务会尝试代为选中。\n\n底卡满破后才批量选取。筛选不符、配置了礼装保留目标或需要使用其他允许的素材时，改为逐张选取。"
+    },
+    "搓丸子-礼装强化批次上限": {
+      "type": "input",
+      "label": "最多礼装强化批次",
+      "inputs": [
+        {
+          "name": "max_material_batches",
+          "label": "最多礼装强化批次",
+          "default": "10",
+          "pipeline_type": "int",
+          "verify": "^(0|[1-9][0-9]{0,3})$"
+        }
+      ],
+      "pipeline_override": {
+        "执行搓丸子": {
+          "attach": {
+            "max_material_batches": "{max_material_batches}"
+          }
+        }
+      },
+      "description": "累计本次搓丸子任务的实际礼装强化批次，换底卡和仓满恢复时继续累计。填0时不提交礼装强化。"
+    },
+    "搓丸子-礼装强化QP上限": {
+      "type": "input",
+      "label": "礼装强化总QP上限",
+      "inputs": [
+        {
+          "name": "max_ce_qp",
+          "label": "礼装强化总QP上限",
+          "default": "100000",
+          "pipeline_type": "int",
+          "verify": "^(0|[1-9][0-9]{0,8})$"
+        }
+      ],
+      "pipeline_override": {
+        "执行搓丸子": {
+          "attach": {
+            "max_ce_qp": "{max_ce_qp}"
+          }
+        }
+      },
+      "description": "累计本次搓丸子任务中礼装强化消耗的QP。预计下一批将超过上限时，在扣费前停止礼装强化。填0时不提交礼装强化。"
     },
     "搓丸子-成品入库": {
       "type": "select",
@@ -237,7 +314,7 @@
           ]
         }
       ],
-      "description": "使用友情点持续召唤，不影响原每日免费友情任务。请确认游戏自动变还设定不会处理保留对象或所需材料。"
+      "description": "使用友情点持续召唤。请先在游戏的召唤确认框打开「自动变还设定」。国服白色表示会变还，蓝色表示保留。请将要保留的礼装和素材对应星级设为蓝色。游戏会在展示结果前变还卡片，任务无法找回已变还的卡片。"
     },
     "搓丸子-每批抽数": {
       "type": "select",
@@ -267,7 +344,7 @@
           }
         }
       ],
-      "description": "100抽尚未完成整批保留对象遍历，当前不允许与保留目标同时开启；流程尚待实机校准。"
+      "description": "100抽无法逐页检查保留对象。需要锁定指定从者或礼装时，请选择10抽。"
     },
     "搓丸子-寻找方向": {
       "type": "select",
@@ -672,7 +749,7 @@
           ]
         }
       ],
-      "description": "复用现有从者强化能力。此处是从者经验值卡，与丸子所用概念礼装无关。"
+      "description": "按游戏预选消耗从者经验值卡，可能包含五星经验值卡。「存入4星经验值卡」等整理选项不限制强化素材。如需限定素材星级，请先检查游戏内的「推荐选择」，或关闭「自动喂从者」并手动强化。"
     },
     "搓丸子-QP满处理": {
       "type": "select",
@@ -721,7 +798,8 @@
             "max_cycles": "{max_cycles}"
           }
         }
-      }
+      },
+      "description": "限制外层循环和各类整理的处理轮数。礼装强化批次和QP上限在「自动搓丸子」下单独设置。"
     }
   }
 }

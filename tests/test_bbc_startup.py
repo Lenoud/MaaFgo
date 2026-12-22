@@ -188,6 +188,8 @@ class AgentStartTests(unittest.TestCase):
         self.ns = load_classes(ROOT / "agent/custom/bbc_action.py", {"ExecuteBbcTask", "BattleType"}, {
             "CustomAction": CustomAction, "IntEnum": IntEnum, "threading": threading,
             "mfaalog": self.log, "time": NS(sleep=Mock()), "get_manager": lambda: self.manager,
+            "map_battle_attempt": Mock(return_value=None),
+            "close_bbc_processes": Mock(),
         })
         self.action = self.ns["ExecuteBbcTask"]()
         self.context = NS(tasker=NS(stopping=False), override_pipeline=Mock(), get_node_data=lambda _: {
@@ -239,6 +241,32 @@ class AgentStartTests(unittest.TestCase):
                     {"event": "popup_closed", "popup_title": "脚本停止！"}, {}]
         self.assertFalse(self.action._handle_popups(messages, False, False, self.state, self.manager))
         self.assertFalse(self.state["finished"])
+
+    def test_script_end_distinguishes_missing_battle_screen_from_completion(self):
+        self.action._ensure_bbc_connected = Mock(return_value=True)
+        self.action._verify_emulator_connection = Mock(return_value=True)
+        self.action._restart_bbc = Mock(return_value=False)
+        self.ns["time"].time = Mock(return_value=0)
+        for reason, success in (("\n当前界面未检测到刷本阶段（需处于助战选择、队伍编辑、战斗加载 或者 战斗中 其中任一阶段）", False),
+                                ("", True)):
+            with self.subTest(reason=reason):
+                def start(*args):
+                    state = args[-2]
+                    state["battle_confirmed"] = True
+                    callback = self.manager.set_popup_callback.call_args.args[0]
+                    callback({"event": "popup_show", "popup_title": "脚本停止！",
+                              "popup_message": "页面0任务结束！" + reason})
+                    return state
+
+                self.action._setup_and_start_battle = Mock(side_effect=start)
+                self.context.override_pipeline.reset_mock()
+                self.log.info.reset_mock()
+                self.assertEqual(self.action.run(self.context, None).success, success)
+                self.action._restart_bbc.assert_not_called()
+                self.assertEqual("战斗正常结束" in str(self.log.info.call_args_list), success)
+                if not success:
+                    failure = self.context.override_pipeline.call_args.args[0]["BBC战斗失败"]
+                    self.assertIn("助战选择", failure["focus"]["Node.Recognition.Starting"])
 
     def test_same_popup_from_callback_and_queue_is_answered_once(self):
         msg = {"event": "popup_show", "popup_title": "助战排序不符合", "popup_message": "test", "popup_id": "123"}
@@ -295,7 +323,40 @@ class AgentStartTests(unittest.TestCase):
         self.action._restart_bbc = Mock(return_value=True)
         self.assertTrue(self.action.run(self.context, None).success)
         self.action._restart_bbc.assert_called_once()
+        self.ns["close_bbc_processes"].assert_not_called()
         self.assertTrue(any("startup timeout" in str(c) for c in self.log.warning.call_args_list))
+
+    def test_stop_during_bbc_battle_closes_processes_without_retrying(self):
+        def interrupted(*args):
+            self.context.tasker.stopping = True
+            return {"success": False, "error": "interrupted", "need_restart": True}
+
+        self.action._execute_single_battle = Mock(side_effect=interrupted)
+        self.action._restart_bbc = Mock()
+        self.assertFalse(self.action.run(self.context, None).success)
+        self.action._restart_bbc.assert_not_called()
+        self.ns["close_bbc_processes"].assert_called_once_with(scan_cmdline=False)
+
+    def test_stop_during_restart_wait_skips_relaunch(self):
+        def stop_during_process_exit_wait(seconds):
+            if seconds == 3:
+                self.context.tasker.stopping = True
+
+        self.context.run_task = Mock(return_value=True)
+        self.ns["time"].sleep.side_effect = stop_during_process_exit_wait
+        self.assertFalse(self.action._restart_bbc(self.context))
+        self.context.run_task.assert_called_once_with("停止bbc")
+
+    def test_mixed_map_failure_is_reported_without_restarting_bbc(self):
+        self.ns["map_battle_attempt"].return_value = NS(started=False, bbc_idle=True)
+        self.action._execute_single_battle = Mock(return_value={
+            "success": False, "error": "startup timeout", "need_restart": True,
+        })
+        self.action._restart_bbc = Mock()
+        self.assertFalse(self.action.run(self.context, None).success)
+        self.action._execute_single_battle.assert_called_once()
+        self.action._restart_bbc.assert_not_called()
+        self.ns["close_bbc_processes"].assert_not_called()
 
     def test_game_exception_keeps_restart_reason_in_failure_result(self):
         self.action._ensure_bbc_connected = Mock(return_value=True)

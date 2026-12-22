@@ -6,6 +6,8 @@
 
 ## 下载与设备要求
 
+**建议将手机系统升级到 Android 14 或更高版本。** 如果你经常边刷本边使用其他应用，升级后可以利用系统的独立焦点功能，减少主屏操作对[后台模式](#后台模式)的干扰。
+
 前往 [GitHub Releases](https://github.com/xlxyvergil/MaaFgo/releases)，在对应版本的 **Assets** 中下载适合设备的 APK，直接安装；已完成同步的版本也可从 [Mirror酱](https://mirrorchyan.com/zh/projects) 选择 Android 和对应架构下载。安卓包与 Windows 包在同一个版本中提供；部分旧版本没有 APK，请选择包含 APK 附件的版本。
 
 | 设备 | Releases 下载文件 | 使用要求 |
@@ -35,9 +37,33 @@
 
 **超宽屏优先使用后台模式。** `2160×720` 等主屏不需要修改，后台仍以独立的 1280×720 游戏画面识别和点击。设备或系统限制虚拟屏时，再尝试前台模式。后台模式中的部分游戏 SDK 登录或授权窗口仍可能短暂出现在主屏；不能保证所有窗口都留在预览中。
 
+### 战斗点击时长
+
+在“设置 → 其他设置 → 战斗点击时长”选择档位，下次启动任务时生效。前台和后台都适用，只影响攻击按钮、5 张指令卡和 3 张宝具卡。
+
+| 档位 | 按住时长 |
+| --- | --- |
+| 默认 | 500 毫秒。首次使用和从旧版升级时使用此档。 |
+| 跟随帧率 | 与普通点击相同，按 3 帧计算，最短 200 毫秒、最长 500 毫秒。例如 10 FPS 时按住 300 毫秒。读取不到帧率时使用 200 毫秒。 |
+| 快速 | 100 毫秒。低帧率时可能漏点。 |
+
+开启“后台点击加速”后，后台任务优先按焦点调整时长，无法判断焦点时这 9 个按钮按住 500 毫秒。所选档位会保留，前台任务和关闭加速后的后台任务仍使用该档位。
+
 ### 后台模式
 
 在首页将“运行模式”设为“后台模式”，配置任务后从任务页开始。运行时可查看顶部预览；MuMu 已验证返回桌面后继续执行。厂商省电和后台清理策略可能影响持续运行，请按应用提示设置后台权限。
+
+**手动进关后交给 MaaFGO 接管**
+
+1. 确认首页的服务器。在“任务 → 快捷选项 → 启动后台游戏”中确认渠道，点“启动”。无需勾选任务。启动窗口优先使用当前配置中“登录”任务选择的渠道，临时改选只对本次启动生效。
+2. 点任务页上方的游戏预览，进入全屏后手动登录并进关。点右上角的关闭按钮返回任务页，游戏会留在虚拟屏中。
+3. 确认当前画面符合接管任务的起始要求，取消勾选“登录”和已经手动完成的进本步骤，只勾选要运行的任务，再点“开始任务”。
+
+重复启动同一客户端会保留当前进度。如果该客户端已在其他屏幕运行，MaaFGO 会提示你先处理原会话。需要更换客户端时，请先确认可以退出当前游戏，再使用“快捷选项 → 关闭目标应用”。
+
+**后台点击加速（默认关闭）** 可在“设置 → 其他设置 → 后台点击加速”中开启，下次启动后台任务时生效。游戏保持焦点时会缩短按压，点击需要切回游戏时会延长按压。无法判断焦点时沿用原有时长。若出现漏点或选卡错误，请先停止任务，关闭此开关后重试。[查看 P30 实测](TESTING.md#后台点击加速实测)
+
+操作主屏可能让后台的 FGO 失去焦点，导致下一次点击没有生效。Android 14 及以上允许 MaaFGO 为游戏虚拟屏申请独立焦点，能否生效取决于系统和权限。如果手机暂时无法升级，或应用提示“已改用兼容方式创建”，建议在自动攻击和选卡期间尽量少点主屏、少切换应用。[查看后台点击实测](TESTING.md#后台点击与焦点切换)
 
 应用内屏保会显示黑色界面并降低窗口亮度，任务继续在虚拟屏运行。它需要 MaaFGO 界面可见，不等同于按电源键后的系统息屏；真息屏和长时间连续运行尚未完成验收。
 
@@ -56,13 +82,17 @@
 
 安卓仅提供原生自动战斗，保留技能、宝具、指令卡策略与 Chaldea 参数转换；桌面版仍可使用 BBC。原生策略不保证逐张复现分享队伍中指定的面卡顺序，请先验证目标关卡。
 
-自定义助战礼装使用标准图片文件列表，选择已有礼装和满破条件即可，不依赖修改版 MXU。列表来自 APK 内置模板；桌面上的目录刷新和大图预览未移植，添加自定义图片需要重新打包。模型已随包提供，但 ARM64 的模型加载和离线推理通过不等于所有助战条件的实屏筛选均已验收。
+APK 已内置礼装扩展包中的助战识别图片，无需另行下载。在“自定义助战”中选好满破状态，将“选择方式”改为“扩展礼装（可多选）”即可使用。普通助战和冠位两格都支持。每格勾选多张时，匹配其中一张即可，不勾选表示不限。原有“单选”“多选”仍显示基础列表。
 
-### 从 Chaldea 获取队伍
+导入方案中的助战也能使用这些图片。扩展包里的自动编队图和仓库识别图不随 APK 提供。模型加载和离线推理已通过测试，实机筛选仍需按具体条件验证。
 
-在战斗任务中将“是否使用 Chaldea 队伍”设为“是”，向“Chaldea 队伍导入”粘贴分享链接；独立“Chaldea 自动编队”使用同一输入方式。手机会直接下载并缓存，不需要先在电脑下载 JSON。
+### 导入队伍方案
 
-输入框支持分享链接、队伍 ID、关卡 ID、已有缓存文件名和手机实际可读的 JSON 文件路径。Windows 文件路径不能直接使用，Android 文件选择器给出的 `content://` 地址也不会自动转换。网络获取、缓存读取与原生计划转换已验证，完整游戏自动编队及攻略实战仍需按队伍单独测试。
+在战斗任务中将“使用编辑器/chaldea配置”设为“是”，在“编辑器/chaldea方案导入”点“从图片或 JSON 导入”。选择编辑器导出的一图流原图或已保存的方案 JSON，核对前排、候补和固定回合后，点“确认并应用到当前任务”。APK 会将方案保存到本机并填写文件名。通过聊天软件发送一图流时请选择原图，保留底部全部二维码。导入这两种文件均可离线完成。
+
+任务启动时，MaaFGO 会读取本机已导入的方案，将内容传给后台。原有任务中保存的文件名可以继续用，同一轮运行期间修改文件会在下次启动任务时生效。如果提示找不到文件或无权读取，请点“从图片或 JSON 导入”重新选择原文件并应用。若提示本轮方案超过传输上限，可分批运行任务。
+
+有 Chaldea 分享链接时，可直接粘贴到输入框，由手机下载并缓存。输入框也支持队伍 ID、关卡 ID、已有缓存文件名和后台实际可读的 JSON 路径。独立“Chaldea 自动编队”使用同一入口。完整游戏自动编队及攻略实战需按队伍单独测试。
 
 ### 构建个人从者礼装库
 
@@ -111,6 +141,7 @@ Android 对 `Android/data` 的访问限制因系统而异；这些是手机数�
 ```powershell
 git submodule sync -- Android/MaaFwApp
 git submodule update --init Android/MaaFwApp assets/MaaCommonAssets
+python -m pip install -r extras/support-ce/requirements.txt
 sdkmanager --install "platforms;android-37.0" "build-tools;37.0.0" "cmake;3.22.1" "ndk;29.0.14206865"
 python tools/build_android.py --check-env
 # ARM64 手机
@@ -120,6 +151,10 @@ python tools/build_android.py --abi x86_64
 ```
 
 SDK Manager 使用 command-line tools 19.0（13114758），与 CI 一致；MaaFramework、Python 内核及 NDK 版本见 [versions.json](versions.json)。MaaFramework 与 Python 内核中的 maafw 版本必须匹配。
+
+安卓从 MaaFramework v5.16.1 开始按 APK 架构选择 OCR 后端。ARM64 使用 NCNN CPU，x86_64 使用框架默认的 ONNX Runtime。两种 APK 均保留框架依赖的两套动态库，Python 自定义识别继续使用 ONNX Runtime。首次升级请完整构建两个目标架构各自的 Python 内核。旧版内核无法配合新版框架使用，`--skip-runtime` 会检查版本和 ABI。
+
+仅构建 ARM64 时，资源准备脚本会按构建主机下载 [pnnx 20260112](https://github.com/pnnx/pnnx/releases/tag/20260112)，校验 SHA-256 后缓存在 `Android/.cache/`。支持 Windows x64、Linux x64 和 Linux ARM64。离线构建可先将对应的原始 ZIP 放入该目录。更新转换工具前要重新验证两种 ABI 的模型加载和识别结果，pnnx 20261020 生成的动态 Reshape 在该框架的 NCNN 库上会加载失败。
 
 原有 0001–0008 外壳补丁已逐项迁为 fork 中的正式提交，构建及直接运行 Gradle 均无需应用补丁。迁移对应关系和既有修复说明见 [外壳迁移记录](patches/README.md)。全新检出、构建和测试后，外壳源码应保持干净；CI 会检查这一点。
 
@@ -131,6 +166,10 @@ SDK Manager 使用 command-line tools 19.0（13114758），与 CI 一致；MaaFr
 python tools/build_android.py --skip-runtime
 python tools/build_android.py --abi x86_64 --skip-runtime
 ```
+
+同一工作目录中的 `tools/build_android.py` 和 `tools/prepare_android.py` 会自动排队，共用的资源和 Gradle 配置会保留到当前 APK 校验并复制完成。需要并行构建两种架构时，请使用独立的工作目录。
+
+上述命令每次都会重新生成安卓资源，包括从编队编辑器的从者目录提取的无目标技能清单，以及从 `extras/support-ce` 生成的助战模板。即使使用 `--skip-runtime`，也会对照 `Android/out/resource-sha256.json` 核对 APK 内 `assets/pi.zip` 的全部 `agent/` 和 `resource/SupportCE/` 文件。两种架构都要求 Python OCR 目录 `resource/model/ocr/` 中的 `det.onnx`、`rec.onnx` 和 `keys.txt` 存在、非空且哈希相符。校验失败时，原有输出包不会更新。直接运行 Gradle 会跳过排队、资源生成和校验，修改战斗代码或识别资料后请使用 `tools/build_android.py`。
 
 正式签名包使用 `python tools/build_android.py --release`，需设置 `KEYSTORE_PATH`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`。tag 构建通过 GitHub Secrets 使用固定正式密钥，签名及验证说明见 [signing/README.md](signing/README.md)。`profile.yaml` 中的 `update.mirrorchyanRid` 固定为 `MaaFgo_exec`，APK 原样上传，不套 ZIP。Windows 上传到 `MaaFgo`，Android ARM64 / x86_64 上传到 `MaaFgo_exec`；更新日志也分别同步两个项目。安卓稳定版上传到 stable，alpha / beta / rc / dev / ci 预发布上传到 beta。
 
@@ -158,10 +197,11 @@ python tools/build_android.py --abi x86_64 --skip-runtime
 
 | 层面 | 适配方式 |
 | --- | --- |
-| 界面与选项 | 展开 `interface.json` imports；`scan_select` 转标准图片文件列表，保留完整文件名、默认项及 attach 参数；`default` 转 `default_case`；Chaldea 文件按钮退回文本输入，任务说明并入 description |
+| 界面与选项 | 展开 `interface.json` imports；`scan_select` 转标准图片文件列表，保留完整文件名、默认项及 attach 参数；`default` 转 `default_case`；安卓外壳为队伍方案输入框提供系统文件选择器，任务说明并入 description |
 | Windows 依赖 | 安卓生成副本移除 BBC 入口、路径、DLL、预设步骤和进程监听；安卓 Agent 不导入 BBC/psutil，公共 Chaldea 解析仍保留，桌面入口和默认配置不变 |
 | Python 与原生库 | APK 内置 CPython、NumPy、maafw 和 NDK 编译的 cv2，配置运行路径；不能直接复用 Windows wheel。`psutil`、`highspy` 不进入手机运行时 |
-| YOLO 与 OCR | 打包 `support_det.onnx`、`quest_detect.onnx` 和 OCR 模型；安卓复用 APK 的 `libonnxruntime.so`，经 C API v17 做单输入 float32 图像的 CPU 推理；桌面继续使用官方 Python wheel |
+| 框架 OCR | 仅在 ARM64 资源副本中把 `resource/base/model/ocr` 的 PP-OCRv6 small 检测和识别模型转成动态尺寸的 NCNN FP32 格式，沿用原字典。x86_64 保留原始 ONNX 模型。单独调用 `tools/prepare_android.py` 时传入与 APK 一致的 `--abi`，默认 arm64-v8a。桌面模型和构建流程不变 |
+| Python 模型 | `support_det.onnx`、`quest_detect.onnx` 以及助战直读使用的 `resource/model/ocr/rec.onnx` 仍通过 APK 的 `libonnxruntime.so` 和 C API v17 在 CPU 上推理 |
 | 控制与后台 | Shizuku/Root 采集和注入触摸，独立虚拟屏运行游戏；修复任务迁移、焦点和取消保护。B 服安卓副本直接启动 `.UnityPlayerNativeActivity`，桌面源启动动作不变 |
 | 分辨率与生命周期 | 后台固定 1280×720 / DPI 240；前台横屏 16:9，尺寸改变后下一轮重建 controller/tasker；运行中尺寸变化拒绝输入并停止，先释放在途图像再关闭采集器 |
 | 屏保 | 在主 Activity 的 Compose 树显示，隐藏时恢复亮度与唤醒标记；不新建可能遮挡虚拟屏的窗口 |
@@ -194,4 +234,4 @@ python tools/check_android_interface.py
 python tools/run_tests.py --suite all
 ```
 
-构建脚本检查 APK 中的 MaaFramework、AgentServer、ONNX、C++ 动态库、Python 入口与 cv2，生成资源 SHA-256 清单。静态检查不代替实机：按授权连接 → 登录 → 低成本任务 → 停止 → 本地数据 → 单场战斗 → 复杂编队逐步验收，Shizuku、Root、前台和后台分别记录结果。
+构建脚本检查 APK 中的 MaaFramework、AgentServer、NCNN、ONNX、C++ 动态库、Python 内核和 cv2，按 SHA-256 清单核对目标架构的框架模型、独立 Python 模型及字典。在对应设备上分别验证国服和日服文字识别，核对实际识别结果。ARM64 日志应出现 `ncnn ocr loaded`，x86_64 的框架模型目录应包含 `det.onnx` 和 `rec.onnx`。再按授权连接 → 登录 → 低成本任务 → 停止 → 本地数据 → 单场战斗 → 复杂编队逐步验收，Shizuku、Root、前台和后台分别记录结果。

@@ -8,6 +8,7 @@ on:
     paths:
       - ".github/workflows/install.yml"
       - ".github/workflows/android.yml"
+      - "requirements-maafw.txt"
       - "assets/**"
       - "web/battle-editor/**"
       - "extras/support-ce/**"
@@ -85,13 +86,22 @@ jobs:
         with:
           submodules: true
 
+      - name: Read MaaFramework version
+        shell: pwsh
+        run: |
+          $pin = (Get-Content -Raw requirements-maafw.txt).Trim()
+          if ($pin -notmatch '^maafw==([0-9]+\.[0-9]+\.[0-9]+)$') {
+            throw 'Expected maafw==X.Y.Z in requirements-maafw.txt'
+          }
+          "MAAFW_VERSION=$($Matches[1])" >> $env:GITHUB_ENV
+
       - name: Download MaaFramework
         id: download_mfw
         uses: robinraju/release-downloader@v1
         with:
           repository: MaaXYZ/MaaFramework
           fileName: "MAA-${{ matrix.platform }}-${{ matrix.arch }}*"
-          latest: true
+          tag: v${{ env.MAAFW_VERSION }}
           out-file-path: "deps"
           extract: true
 
@@ -154,7 +164,21 @@ jobs:
         shell: bash
         run: |
           ./install/python/python.exe tools/install-MXU.py ${{ env.tag }}
-          cp -rpvn install/python/. install-mxu/python/
+
+      - name: Verify shared MaaFramework runtime
+        shell: bash
+        run: |
+          env -u MAAFW_BINARY_PATH ./install-mxu/python/python.exe -B -c '
+          import os
+          import sys
+          from pathlib import Path
+          from maa.library import Library
+
+          shared_dir = Path(sys.executable).resolve().parents[1] / "maafw"
+          assert Library.framework_libpath.resolve().parent == shared_dir, Library.framework_libpath
+          actual_version = Library.version()
+          assert actual_version == "v" + os.environ["MAAFW_VERSION"], actual_version
+          '
 
       - name: Copy MXU executable
         shell: bash

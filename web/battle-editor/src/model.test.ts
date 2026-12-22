@@ -2,9 +2,47 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {assertEditable,clone,newBattle,newServantDefaults,newTeamSupportSlot,restoreNewTeamFirstSupport,newTeamMemberDefaults,fillMissingTaskSkillDefaults,members,setMember,turnsOf,writeTurns,rosterAt,makeCard,remapSlots,servantFor,skillAt,replaceServant,swapMembers,filterCatalog,appendSkillAt,appendSkillEntry,appendNPEntry} from './model';
 import type {Json,Catalog} from './model';
-import {hasServantIdentity,isUnspecifiedSupport,memberLabel,clearSupportServantRequirement,setMemberEquipRequirement,actionTitle} from './model';
+import {hasServantIdentity,isUnspecifiedSupport,isSupportMember,memberLabel,clearSupportServantRequirement,setMemberEquipRequirement,setMemberSupportType,actionTitle} from './model';
 import {startPartyDrag,updatePartyDrag,finishPartyDrag} from './partyDrag';
+import {allPlanActions,canChange,clearMysticCode,isMasterSkill,removeMasterSteps} from './model';
+import {reconcileSpecialSkillChoices} from './specialSkillChoices';
 const catalog:Catalog={servants:[{id:1,name:'甲',cards:[2,1,1,3,2]},{id:4,name:'丁',cards:[]}],equips:[],mysticCodes:[]};
+
+test('clearing master equipment removes legacy fallback, skills and swaps in main and extra turns',()=>{
+ const skill={type:'skill',svt:0,skill:1},swap={type:'skill',svt:null,skill:2};
+ const attack={type:'attack',attacks:[{svt:0,isTD:true,card:-1}]};
+ const before=newBattle();
+ before.mysticCode={id:20};
+ before.team.onFieldSvts[0]={svtId:1};
+ before.team.backupSvts[0]={svtId:4};
+ before.delegate={replaceMemberIndexes:[[0,0]],future:1};
+ before.actions=[skill,swap,{...attack,maaExtraTurns:[{
+  actions:[swap,{type:'skill',skill:0},skill,attack],
+  delegate:{replaceMemberIndexes:[[0,0]],future:2},
+ }]},{type:'skill',svt:null,skill:0}];
+ const data=clone(before);
+ clearMysticCode(data);
+ reconcileSpecialSkillChoices(before,data,catalog);
+ removeMasterSteps(data);
+ assertEditable(data);
+ assert.equal(data.team.mysticCode,null);
+ assert.ok(!('mysticCode' in data));
+ assert.equal(canChange(data),false);
+ assert.deepEqual(data.delegate,{future:1});
+ assert.equal(allPlanActions(data).some(isMasterSkill),false);
+ assert.deepEqual(data.actions,[skill,{...attack,maaExtraTurns:[{actions:[skill,attack],delegate:{future:2}}]},{type:'attack',attacks:[]}]);
+ assert.equal(before.team.mysticCode.mysticCodeId,210);
+ assert.equal(before.actions.length,4);
+});
+
+test('an empty master slot leaves automatic combat untouched and rejects new master skills',()=>{
+ const data=newBattle();
+ clearMysticCode(data);
+ removeMasterSteps(data);
+ assert.throws(()=>appendSkillEntry(data,0,{raw:{type:'skill',svt:null,skill:1},index:0},catalog),/选择御主礼装/);
+ assert.deepEqual(data.actions,[]);
+ assert.ok(!('delegate' in data));
+});
 test('CE-only friend support is a real requirement with unknown identity, never an invented servant',()=>{
  for(const svtId of [undefined,null,0]){
   const member={supportType:'friend',svtId,equip1:{id:10}};
@@ -17,6 +55,55 @@ test('CE-only friend support is a real requirement with unknown identity, never 
  assert.equal(hasServantIdentity({svtId:1}),true);assert.equal(memberLabel({svtId:1},catalog),'甲');
  assert.equal(memberLabel({svtId:999},catalog),'从者 #999');assert.equal(memberLabel(null,catalog),'未配置从者');
  for(const supportType of ['none','npc','fixed'])assert.equal(isUnspecifiedSupport({supportType}),false);
+});
+test('empty support flags never reserve a position or override an explicitly chosen support',()=>{
+ const data=newBattle();
+ data.team.onFieldSvts=[{supportType:'friend',svtId:0,lv:100},{svtId:1},null];
+ data.team.backupSvts=[{supportType:'npc'}, {supportType:'fixed',svtId:null}, {supportType:'friend'}];
+ const before=clone(data);
+ assert.deepEqual(members(data),[null,{svtId:1},null,null,null,null]);
+ assert.equal(newTeamSupportSlot(data,true),0);assert.equal(members(data).some(isSupportMember),false);
+ assert.equal(memberLabel(data.team.onFieldSvts[0],catalog),'未配置从者');
+ assert.deepEqual(data,before);
+ setMemberEquipRequirement(data,4,'equip1',10,false,true);
+ assert.deepEqual(members(data)[4],{supportType:'friend',equip1:{id:10}});
+ assert.equal(members(data).filter(isSupportMember).length,1);
+ assert.deepEqual(data.team.onFieldSvts,before.team.onFieldSvts);
+ assert.throws(()=>setMemberEquipRequirement(data,5,'equip1',10,false,true),/新增助战/);
+ const grand={supportType:'friend',grandSvt:true,classBoardData:{grandBondEquipSkillChange:false}};
+ assert.equal(isUnspecifiedSupport(grand),true);
+});
+test('a star-map-only support occupies the slot and retains both filters when moved or assigned a servant',()=>{
+ const data=newBattle(),member={supportType:'friend',starMapLevel:62,grandStarMapLevel:0};
+ setMember(data,4,member);
+ assert.equal(newTeamSupportSlot(data,true),null);
+ assert.equal(memberLabel(members(data)[4],catalog),'助战（未指定从者）');
+ assert.equal(isSupportMember(members(data)[4]),true);
+ assert.equal(isUnspecifiedSupport({supportType:'friend',starMapLevel:null}),false);
+ swapMembers(data,1,4);
+ assert.deepEqual(members(data)[1],member);
+ const identified=replaceServant(members(data)[1],1,catalog);
+ assert.equal(identified.starMapLevel,62);assert.equal(identified.grandStarMapLevel,0);
+ clearSupportServantRequirement(identified);
+ assert.deepEqual(identified,member);
+ for(const type of ['', 'none']){
+  const owned:Json={...identified,svtId:1,future:null};
+  setMemberSupportType(owned,type);
+  assert.deepEqual(owned,{svtId:1,future:null,...(type?{supportType:type}:{})});
+ }
+});
+test('support class filter follows the member until the support role or identity is cleared',()=>{
+ const data=newBattle(),member:Json={supportType:'friend',svtId:1,supportClassFilter:'all',equip1:{id:10}};
+ setMember(data,0,member);swapMembers(data,0,4);
+ const replaced=replaceServant(members(data)[4],2,catalog);
+ assert.equal(replaced.supportClassFilter,'all');
+ for(const type of ['','none']){
+  const owned=clone(replaced);
+  setMemberSupportType(owned,type);
+  assert.equal('supportClassFilter' in owned,false);
+ }
+ clearSupportServantRequirement(replaced);
+ assert.deepEqual(replaced,{supportType:'friend',equip1:{id:10}});
 });
 test('only the default new support can receive its first CE before a servant is chosen',()=>{
  const data=newBattle();setMemberEquipRequirement(data,0,'equip1',10,true);

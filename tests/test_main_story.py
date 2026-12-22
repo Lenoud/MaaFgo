@@ -1,4 +1,4 @@
-"""主线外层状态机和 NEXT 合成图验证；不操作设备。"""
+"""主线外层状态机和 NEXT 实拍、合成图验证；不操作设备。"""
 import copy
 import json
 from pathlib import Path
@@ -12,13 +12,15 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "agent"), str(ROOT / "agent/custom")]
-from main_story_action import StoryRunner, StoryStopped, map_swipes
+from main_story_action import StoryRunner, StoryStopped, map_swipes, _SUPPORT_CHECK, _SUPPORT_MISS
 from main_story_recognition import load_templates, match_next
+from strengthening_action import StrengtheningRunner
 from battle.runtime.formation_session import sessions
 
 PANEL = {"主线-副本列表信息"}
 MAP = {"主线-地图菜单", "主线-地图控件"}
 NEXT = "主线-列表NEXT"
+TOUCH_PROMPT = "剧情奖励-展示继续"
 
 
 class Context:
@@ -48,9 +50,13 @@ class Context:
         child.nodes = copy.deepcopy(self.nodes)
         return child
 
-    def run_recognition(self, name, image):
+    def run_recognition(self, name, image, pipeline_override=None):
         self.recognitions.append(name)
-        return NS(hit=name in image, box=[700, 200, 1, 1])
+        if name == "主线-剧情选择-公共边框":
+            return NS(hit=any(item.startswith("主线-剧情选择-") for item in image))
+        if name.startswith("主线-剧情选择-"):
+            name = name.removesuffix("-文字")
+        return NS(hit=name in image or name.removesuffix("特征") in image, box=[700, 200, 1, 1])
 
     def run_action(self, name, box, pipeline_override=None):
         self.actions.append((name, pipeline_override))
@@ -58,7 +64,13 @@ class Context:
 
     def run_task(self, name, pipeline_override=None):
         self.tasks.append((name, pipeline_override))
-        return NS(status=NS(succeeded=True))
+        return self.task_result(name, pipeline_override)
+
+    def task_result(self, name, override, succeeded=True):
+        nodes = []
+        if name == _SUPPORT_CHECK and succeeded:
+            nodes.append(NS(name=override[name]["next"][0], completed=True))
+        return NS(status=NS(succeeded=succeeded), nodes=nodes)
 
     def clear_hit_count(self, name):
         self.cleared.append(name)
@@ -71,12 +83,12 @@ class Context:
         return True
 
 
-def runner(frames=(), config=None):
+def runner(frames=(), config=None, *, runner_type=StoryRunner):
     ctx = Context(frames, config)
     clock = [0.0]
     def sleep(seconds):
         clock[0] += seconds
-    return StoryRunner(ctx, clock=lambda: clock[0], sleep=sleep), ctx
+    return runner_type(ctx, clock=lambda: clock[0], sleep=sleep), ctx
 
 
 class RoutingTests(unittest.TestCase):
@@ -86,6 +98,90 @@ class RoutingTests(unittest.TestCase):
         })
         self.assertIsNone(r.locate())
         self.assertEqual(c.actions, [])
+    def test_confirmed_formation_skips_only_story_and_rewards_during_handoff(self):
+        page = {"进本-队伍确认", "进本-队伍确认页可开始"}
+        for kind in (StoryRunner, StrengtheningRunner):
+            with self.subTest(runner=kind):
+                r, ctx = runner([page] * 3, runner_type=kind)
+                r.skip_confirm_until = 30
+                r.reach_formation()
+                self.assertEqual(ctx.actions, [])
+                self.assertEqual(ctx.recognitions.count("进本-队伍确认"), 3)
+                self.assertEqual(ctx.recognitions.count("进本-队伍确认页可开始"), 3)
+                for name in ("主线限制-空槽", "主线限制-固定成员", "进本-攻略提示关闭",
+                             "主线-编队弹窗关闭保底", "进本-战斗教程前进"):
+                    self.assertEqual(ctx.recognitions.count(name), 3, name)
+                self.assertFalse(any(name.startswith((
+                    "剧情奖励-", "结算-奖励详情返回", "主线-剧情选择-", "跳过剧情-",
+                )) for name in ctx.recognitions))
+
+    def test_handoff_popup_takes_priority_and_next_frame_restores_story_and_rewards(self):
+        page = {"进本-队伍确认", "进本-队伍确认页可开始"}
+        hint, story = "进本-攻略提示关闭", "跳过剧情-点击跳过"
+        for kind in (StoryRunner, StrengtheningRunner):
+            with self.subTest(runner=kind):
+                frames = [page | {hint}, page, {"进本-队伍确认", story}]
+                expected = [hint, story]
+                if kind is StrengtheningRunner:
+                    frames.append({"进本-队伍确认", TOUCH_PROMPT})
+                    expected.append(TOUCH_PROMPT)
+                r, ctx = runner(frames + [page] * 3, runner_type=kind)
+                r.reach_formation()
+                self.assertEqual([name for name, _ in ctx.actions], expected)
+                self.assertFalse(ctx.frames)
+
+    def test_handoff_keeps_battle_priority_over_visible_formation(self):
+        image = {"进本-队伍确认", "进本-队伍确认页可开始", "进本-战斗主界面已出现"}
+        r, ctx = runner([image])
+        r.reach_formation()
+        self.assertEqual(r.clock(), 0)
+        self.assertEqual(ctx.actions, [])
+
+    def test_strengthening_rewards_still_take_priority_outside_handoff(self):
+        r, ctx = runner(runner_type=StrengtheningRunner)
+        image = {"进本-队伍确认", "进本-队伍确认页可开始", "剧情奖励-礼装详情关闭"}
+        for entering in (True, False):
+            self.assertTrue(r.interrupt(image, entering=entering))
+        self.assertEqual([name for name, _ in ctx.actions], ["剧情奖励-礼装详情关闭"] * 2)
+
+    def test_formation_handoff_checks_start_once_per_frame_even_on_miss(self):
+        page = "进本-队伍确认"
+        r, ctx = runner([set(), {page}, {page}, {page}])
+        r.reach_formation()
+        self.assertEqual(ctx.recognitions.count(page), 4)
+        self.assertEqual(ctx.recognitions.count("主线限制-空槽"), 3)
+        self.assertEqual(ctx.recognitions.count("主线限制-固定成员"), 3)
+        self.assertEqual(ctx.actions, [])
+        self.assertFalse(hasattr(r, "_formation_probe"))
+
+    def test_chapter_title_retries_unreadable_frame_and_caches_only_for_this_run(self):
+        r, ctx = runner()
+        title = "主线-黄金树海标题"
+        target = "主线-地图NEXT"
+        marker = "主线-地图NEXT标记"
+        overrides = []
+        recognize = ctx.run_recognition
+
+        def record(name, image, override=None):
+            if name in (target, marker):
+                overrides.append(override)
+            return recognize(name, image)
+
+        with patch.object(ctx, "run_recognition", side_effect=record):
+            r.map_target(set())
+            r.map_target({title, target})
+            r.reset_restriction_state()
+            r.map_target({target})
+            r.reco(marker, {marker})
+        self.assertEqual(ctx.recognitions.count(title), 2)
+        self.assertEqual(overrides, [None] + [{"主线-配置": {"attach": {"mictlan": True}}}] * 3)
+        StoryRunner(ctx).map_target({target})
+        self.assertEqual(ctx.recognitions.count(title), 3)
+
+    def test_jp_map_skips_chinese_chapter_title(self):
+        r, ctx = runner(config={"server": "jp"})
+        r.map_target({"主线-地图NEXT"})
+        self.assertEqual(ctx.recognitions, ["主线-地图NEXT"])
 
     def test_panel_has_priority_even_with_visible_map_target(self):
         r, c = runner([PANEL | MAP | {NEXT, "主线-地图NEXT"}])
@@ -198,25 +294,31 @@ class RoutingTests(unittest.TestCase):
                          ["跳过剧情-点击跳过", "跳过剧情-确认跳过",
                           "跳过剧情-点击跳过", "跳过剧情-确认跳过"])
 
-    def test_special_formation_popup_stops_before_generic_battle_flow(self):
+    def test_disabled_restrictions_keep_normal_formation_flow(self):
         r, c = runner([{"进本-选择助战"},
-                       {"主线-编制限制", "进本-队伍确认"}],
+                       *[{"主线-编制限制", "进本-队伍确认"}] * 3,
+                       {"进本-战斗主界面已出现"}],
                       {"auto_handle_restrictions": False})
-        with self.assertRaisesRegex(StoryStopped, "需要手动调整"):
-            r.fight()
-        self.assertEqual([n for n, _ in c.actions], ["进本-选择助战"])
-        self.assertEqual(c.tasks, [])
+        r.fight()
+        self.assertNotIn("主线-编制限制", c.recognitions)
+        self.assertFalse(r.current_restricted)
+        self.assertEqual(c.actions, [])
+        self.assertEqual([n for n, _ in c.tasks], [_SUPPORT_CHECK, "进本流程", "原生自动战斗入口"])
+        self.assertIn("进本-选择助战", c.tasks[0][1])
 
-    def test_restriction_stops_immediately_at_start_and_during_entry(self):
-        popup = {"主线-编制限制", "进本-队伍确认", "进本-关闭告知弹窗",
+    def test_disabled_restriction_processing_does_not_close_unknown_dialog(self):
+        popup = {"主线-编制限制", "进本-队伍确认", "进本-编成条件提示",
                  "主线-编队弹窗关闭保底"}
-        for mode in ("native", "bbc"):
+        for config in ({"auto_handle_restrictions": False}, {"battle_mode": "bbc"}):
             for method in ("run", "wait_after_quest_click", "reach_formation"):
-                with self.subTest(mode=mode, method=method):
-                    r, c = runner([popup], {"battle_mode": mode, "auto_handle_restrictions": False})
-                    with self.assertRaisesRegex(StoryStopped, "手动调整"):
+                with self.subTest(config=config, method=method):
+                    r, c = runner([popup], config)
+                    with self.assertRaisesRegex(StoryStopped, "弹窗需要确认"):
                         getattr(r, method)()
                     self.assertLess(r.clock(), 1)
+                    self.assertNotIn("主线-编制限制", c.recognitions)
+                    self.assertNotIn("进本-编成条件提示特征", c.recognitions)
+                    self.assertFalse(r.current_restricted)
                     self.assertEqual(c.actions, [])
                     self.assertEqual(c.tasks, [])
                     self.assertEqual((r.completed, r.battles), (0, 0))
@@ -227,6 +329,18 @@ class RoutingTests(unittest.TestCase):
                       {"quest_limit": 1})
         r.run()
         self.assertEqual([n for n, _ in c.tasks], ["进本流程", "原生自动战斗入口"])
+        entry = c.tasks[0][1]
+        for name in ("进本流程", "进本-队伍确认", "进本-编队处理", "进本-助战兜底跳过编队",
+                     "自动编队完成", "手动编队检查完成", "进本-点击队伍确认"):
+            with self.subTest(node=name):
+                node = {**c.nodes[name], **entry.get(name, {})}
+                self.assertNotIn("action", node)
+                self.assertEqual((node["pre_delay"], node["post_delay"]), (0, 0))
+        click = "进本-实际点击队伍确认"
+        self.assertEqual(c.nodes[click]["action"]["type"], "Click")
+        self.assertEqual(c.nodes[click]["post_delay"], 1000)
+        self.assertNotIn("pre_delay", entry[click])
+        self.assertNotIn("post_delay", entry[click])
         self.assertEqual(c.actions, [])
         self.assertNotIn("主线-列表NEXT", c.recognitions)
         self.assertEqual((r.completed, r.battles), (1, 1))
@@ -271,15 +385,62 @@ class RoutingTests(unittest.TestCase):
                                {"进本-战斗主界面已出现"}])
                 c.nodes["进本流程"]["next"] = [support_name, "进本-队伍确认"]
                 r.fight()
-                custom = support_name in ("助战action", "Chaldea助战action")
-                self.assertEqual([n for n, _ in c.actions], [] if custom else [support_name])
+                self.assertEqual(c.actions, [])
                 self.assertEqual([n for n, _ in c.tasks],
-                                 ([support_name] if custom else [])
-                                 + ["进本流程", "原生自动战斗入口"])
-                if custom:
-                    self.assertEqual(c.tasks[0][1], {
-                        support_name: {"next": [], "on_error": []}
-                    })
+                                 [_SUPPORT_CHECK, "进本流程", "原生自动战斗入口"])
+                override = c.tasks[0][1]
+                self.assertEqual(override[_SUPPORT_CHECK]["next"], [support_name, _SUPPORT_MISS])
+                self.assertEqual(override[support_name], {"next": [], "on_error": []})
+
+    def test_support_transition_keeps_checking_popups_and_formation_without_reselecting(self):
+        support, popup = "助战action", "进本-攻略提示关闭"
+        r, c = runner([{support}] * 5 + [{popup, support}, {"进本-队伍确认"}],
+                      {"auto_handle_restrictions": False})
+        c.nodes["进本流程"]["next"] = [support]
+        r.reach_formation()
+        self.assertEqual([n for n, _ in c.tasks], [_SUPPORT_CHECK])
+        self.assertEqual([n for n, _ in c.actions], [popup])
+        self.assertEqual(c.recognitions.count(support), 1)
+
+    def test_support_retry_needs_consecutive_fresh_frames_after_grace(self):
+        for support in ("进本-选择助战", "助战action", "Chaldea助战action"):
+            with self.subTest(support=support):
+                r, c = runner([{support}] * 9 + [set(), {support}, {"进本-战斗主界面已出现"}])
+                c.nodes["进本流程"]["next"] = [support]
+                r.reach_formation()
+                self.assertEqual([n for n, _ in c.tasks], [_SUPPORT_CHECK])
+                self.assertEqual(c.frames, [])
+
+    def test_stuck_support_retries_once_then_stops_after_second_grace(self):
+        support = "Chaldea助战action"
+        r, c = runner([{support}], {"transition_timeout": 10})
+        c.nodes["进本流程"]["next"] = [support]
+        with self.assertRaisesRegex(StoryStopped, "已选择助战两次"):
+            r.reach_formation()
+        self.assertEqual([n for n, _ in c.tasks], [_SUPPORT_CHECK] * 2)
+        self.assertGreaterEqual(r.clock(), 9)
+
+    def test_support_recheck_miss_does_not_extend_timeout_or_count_as_selection(self):
+        support = "助战action"
+        r, c = runner([{support}], {"transition_timeout": 10})
+        c.nodes["进本流程"]["next"] = [support]
+        def miss(name, pipeline_override):
+            r.sleep(1)
+            self.assertLess(r.clock(), 15)
+            return NS(status=NS(succeeded=True), nodes=[NS(name=_SUPPORT_MISS, completed=True)])
+        with patch.object(c, "run_task", side_effect=miss), \
+             self.assertRaisesRegex(StoryStopped, "助战后未确认"):
+            r.reach_formation()
+        self.assertLess(r.clock(), 12)
+
+    def test_support_search_failure_is_not_treated_as_transition(self):
+        support = "助战action"
+        r, c = runner([{support}, {"进本-队伍确认"}])
+        c.nodes["进本流程"]["next"] = [support]
+        with patch.object(c, "run_task", return_value=NS(status=NS(succeeded=False))), \
+             self.assertRaisesRegex(StoryStopped, "未能完成助战选择"):
+            r.reach_formation()
+        self.assertEqual(c.frames, [{"进本-队伍确认"}])
 
     def test_auto_formation_popup_has_priority_over_visible_formation(self):
         popup = "进本-自动编队确认"
@@ -304,6 +465,47 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(r.interrupt({"主线限制-编队决定"}, entering=True))
         self.assertEqual([n for n, _ in c.actions], ["进本-自动编队确认", "主线限制-编队决定"])
         self.assertEqual(c.tasks, [])
+
+    def test_slow_recognition_after_formation_decide_can_confirm_after_original_deadline(self):
+        popup = "进本-自动编队确认"
+        decide = "主线限制-编队决定"
+        formation = "进本-队伍确认"
+        r, c = runner([{popup}, {decide}, {formation}, {formation}], {"transition_timeout": 10})
+        recognize = c.run_recognition
+
+        def slow_recognition(name, image, pipeline_override=None):
+            if name == "主线限制-空槽" and formation in image:
+                r.sleep(12)
+            return recognize(name, image)
+
+        with patch.object(c, "run_recognition", side_effect=slow_recognition):
+            r.reach_formation()
+
+        self.assertEqual([name for name, _ in c.actions], [popup, decide])
+        self.assertGreater(r.clock(), r.timeout)
+        self.assertEqual(c.frames, [])
+
+    def test_formation_after_decide_skips_story_and_generic_popups(self):
+        popup = "进本-自动编队确认"
+        decide = "主线限制-编队决定"
+        formation = "进本-队伍确认"
+        r, c = runner([{popup}, {decide}, *[{formation}] * 3])
+        recognize = c.run_recognition
+        formation_checks = []
+
+        def record_recognition(name, image, pipeline_override=None):
+            if formation in image:
+                formation_checks.append(name)
+            return recognize(name, image)
+
+        with patch.object(c, "run_recognition", side_effect=record_recognition):
+            r.reach_formation()
+
+        self.assertIn("主线限制-空槽", formation_checks)
+        self.assertEqual(formation_checks.count(formation), 3)
+        self.assertTrue(all(name.startswith("主线限制-") or name in (
+            formation, "主线-编制限制", "进本-自动编队确认特征", "进本-战斗主界面已出现", "进本-灰色变更配置",
+        ) for name in formation_checks))
 
     def test_auto_formation_decide_failure_stops_handoff(self):
         r, c = runner([{"进本-自动编队确认"}, {"主线限制-编队决定"}])
@@ -371,14 +573,13 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(r.interrupt({popup}, forming=True))
         self.assertEqual([n for n, _ in c.actions], [popup] * 2)
 
-    def test_formation_close_fallback_never_overrides_manual_restriction(self):
+    def test_disabled_restrictions_still_close_known_strategy_hint(self):
         r, c = runner(config={"auto_handle_restrictions": False})
-        popup = {"主线-编制限制", "主线-编队弹窗关闭保底"}
+        popup = {"进本-攻略提示关闭", "主线-编队弹窗关闭保底"}
         for flags in ({"entering": True}, {"forming": True}):
             with self.subTest(flags=flags):
-                with self.assertRaisesRegex(StoryStopped, "需要手动调整"):
-                    r.interrupt(popup, **flags)
-        self.assertEqual(c.actions, [])
+                self.assertTrue(r.interrupt(popup, **flags))
+        self.assertEqual([name for name, _ in c.actions], ["进本-攻略提示关闭"] * 2)
 
     def test_known_formation_hint_has_priority_over_close_fallback(self):
         hint, fallback, formation = "进本-攻略提示关闭", "主线-编队弹窗关闭保底", "进本-队伍确认"
@@ -519,12 +720,65 @@ class RoutingTests(unittest.TestCase):
         r, c = runner([{"主线-任务完成报酬"}, PANEL, PANEL])
         r.settle()
         self.assertEqual([x[0] for x in c.actions], ["主线-任务完成报酬"])
+        self.assertNotIn(TOUCH_PROMPT, c.recognitions)
         self.assertEqual(c.tasks, [])
 
+    def test_touch_prompt_during_or_after_settlement_resumes_next_quest(self):
+        for during_settlement in (True, False):
+            with self.subTest(during_settlement=during_settlement):
+                frames = [{"进本-队伍确认"}]
+                if not during_settlement:
+                    frames.extend([MAP, MAP])
+                frames.append({TOUCH_PROMPT})
+                r, c = runner(frames, {"transition_timeout": 10, "quest_limit": 2})
+                original_action = c.run_action
+
+                def click(name, box, pipeline_override=None):
+                    self.assertEqual(name, TOUCH_PROMPT)
+                    self.assertGreaterEqual(r.clock(), r.timeout)
+                    self.assertIs(pipeline_override[name]["action"]["param"]["target"], True)
+                    c.frames.extend([PANEL | {NEXT}] * 3)
+                    return original_action(name, box, pipeline_override)
+
+                c.run_action = click
+                with patch.object(r, "fight") as fight, patch.object(r, "enter", return_value="story") as enter:
+                    r.run()
+                fight.assert_called_once()
+                enter.assert_called_once()
+                self.assertEqual(c.recognitions.count(TOUCH_PROMPT), 1)
+                self.assertEqual([n for n, _ in c.actions], [TOUCH_PROMPT])
+                self.assertEqual((r.completed, r.battles), (2, 1))
+
+    def test_touch_prompt_after_story_preserves_story_and_waits_for_return(self):
+        r, c = runner([{"跳过剧情-点击跳过"}, {"跳过剧情-确认跳过"}, {TOUCH_PROMPT}],
+                      {"transition_timeout": 10})
+        original_action = c.run_action
+
+        def click(name, box, pipeline_override=None):
+            if name == TOUCH_PROMPT:
+                c.frames.append(MAP)
+            return original_action(name, box, pipeline_override)
+
+        c.run_action = click
+        self.assertEqual(r.wait_after_quest_click(), "story")
+        self.assertGreaterEqual(r.clock(), r.timeout + 3)
+        self.assertEqual([n for n, _ in c.actions],
+                         ["跳过剧情-点击跳过", "跳过剧情-确认跳过", TOUCH_PROMPT])
+
+    def test_stuck_touch_prompt_is_clicked_once_and_does_not_count_as_completion(self):
+        r, c = runner([{"进本-队伍确认"}, {TOUCH_PROMPT}], {"transition_timeout": 10})
+        with patch.object(r, "fight") as fight, self.assertRaisesRegex(StoryStopped, "结算超时"):
+            r.run()
+        fight.assert_called_once()
+        self.assertEqual(c.recognitions.count(TOUCH_PROMPT), 1)
+        self.assertEqual([n for n, _ in c.actions], [TOUCH_PROMPT])
+        self.assertEqual((r.completed, r.battles), (0, 0))
+
     def test_defeat_never_counts_as_success_or_retreats_automatically(self):
-        r, c = runner([{"战斗失败_不回主界面"}])
+        r, c = runner([{"战斗失败_不回主界面", TOUCH_PROMPT}])
         with self.assertRaisesRegex(StoryStopped, "战斗失败"):
             r.settle()
+        self.assertNotIn(TOUCH_PROMPT, c.recognitions)
         self.assertEqual(c.actions, [])
         self.assertEqual(r.battles, 0)
 
@@ -532,6 +786,7 @@ class RoutingTests(unittest.TestCase):
         r, c = runner([set()], {"transition_timeout": 10})
         with self.assertRaisesRegex(StoryStopped, "结算超时"):
             r.settle()
+        self.assertEqual(c.recognitions.count(TOUCH_PROMPT), 1)
         self.assertEqual(c.actions, [])
 
     def test_bbc_is_one_normal_battle(self):
@@ -564,19 +819,19 @@ class RoutingTests(unittest.TestCase):
         r, c = runner([{"助战action"}, formation, formation, formation,
                        {"进本-战斗主界面已出现"}], {"transition_timeout": 10})
         c.nodes["进本流程"]["next"] = ["助战action", "进本-队伍确认"]
-        original = r.task
+        original = Context.run_task
         tokens = []
-        def task(name, override=None):
+        def task(ctx, name, pipeline_override=None):
             token = r.ctx.override["编队身份-会话"]["attach"]["session_id"]
-            if name == "助战action":
+            if name == _SUPPORT_CHECK:
                 tokens.append(token)
                 sessions.set_support_fallback(c.get_task_job().job_id, token, True)
                 r.sleep(60)
             elif name == "原生自动战斗入口":
                 self.assertEqual(token, tokens[0])
                 self.assertTrue(sessions.support_fallback(c.get_task_job().job_id, token))
-            return original(name, override)
-        with patch.object(r, "task", side_effect=task):
+            return original(ctx, name, pipeline_override)
+        with patch.object(Context, "run_task", task):
             r.fight()
         self.assertFalse(sessions.valid(c.get_task_job().job_id, tokens[0]))
 
@@ -607,6 +862,19 @@ class RoutingTests(unittest.TestCase):
 
 
 class NextImageTests(unittest.TestCase):
+    def test_jp_christmas_panel_distinguishes_next_from_new_and_clear(self):
+        path = ROOT / "tests/fixtures/main_story/jp_christmas_next.png"
+        image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+        self.assertIsNotNone(image)
+        templates = load_templates("jp")
+        result = match_next(image, *templates, panel=True)
+        self.assertIsNotNone(result)
+        x, y, _, _ = result[0]
+        self.assertTrue(625 <= x < 1230 and 150 <= y < 255, result)
+        # 只遮住 NEXT，保留同行的 NEW! 和下方自由关卡的 CLEAR。
+        image[95:172, 633:754] = 0
+        self.assertIsNone(match_next(image, *templates, panel=True))
+
     def scene(self, server, scale=1.0, panel=False):
         templ, mask = load_templates(server)
         factor = 2 / 3 * scale
@@ -629,6 +897,15 @@ class NextImageTests(unittest.TestCase):
                     self.assertEqual(result[1]["marker_box"], list(box))
                     self.assertAlmostEqual(result[1]["scale"], scale)
                     self.assertEqual(result[0][1], round(box[1]+box[3]/2+100*scale))
+
+    def test_native_scale_fast_path_keeps_scaled_fallback(self):
+        for scale in (1.0, 0.6):
+            with self.subTest(scale=scale):
+                image, templ, mask, box = self.scene("cn", scale)
+                with patch.object(cv2, "matchTemplate", wraps=cv2.matchTemplate) as match:
+                    result = match_next(image, templ, mask, prefer_native_scale=True)
+                self.assertEqual(result[1]["marker_box"], list(box))
+                self.assertEqual(match.call_count, 1 if scale == 1.0 else 39)
 
     def test_panel_uses_own_roi_and_click_offset(self):
         image, templ, mask, box = self.scene("cn", panel=True)

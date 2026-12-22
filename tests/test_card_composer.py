@@ -230,6 +230,41 @@ class ComposerTests(unittest.TestCase):
         composer.compose(100, 'arts')
         self.assertEqual(composer.cache_info()['entries'], 0)
 
+    def test_reuses_png_and_resized_layers_across_cards_and_regions(self):
+        with patch.object(cv2, 'imdecode', wraps=cv2.imdecode) as decode, \
+                patch('agent.battle.card_composer._premultiplied', wraps=_premultiplied) as resize:
+            self.composer.compose(100, 'arts')
+            self.composer.compose(100, 'arts', portrait_variant=11)
+            self.assertEqual((decode.call_count, resize.call_count), (5, 5))
+            # CN overrides three layers but uses the same base portrait.
+            self.composer.compose(100, 'arts', region='CN')
+            self.assertEqual((decode.call_count, resize.call_count), (8, 8))
+            self.composer.compose(100, 'arts', viewport=(1920, 1080))
+            self.assertEqual((decode.call_count, resize.call_count), (8, 12))
+            self.composer.clear_cache()
+            self.composer.compose(100, 'arts')
+            self.assertEqual((decode.call_count, resize.call_count), (12, 16))
+
+    def test_layer_cache_respects_disabled_cache(self):
+        for kwargs in ({'cache_size': 0}, {'cache_bytes': 0}):
+            composer = CommandCardComposer(self.root, **kwargs)
+            with patch.object(cv2, 'imdecode', wraps=cv2.imdecode) as decode:
+                composer.compose(100, 'arts')
+                composer.compose(100, 'arts')
+                self.assertEqual(decode.call_count, 8)
+                self.assertEqual(composer.cache_info(), {'entries': 0, 'bytes': 0})
+
+    def test_layers_and_cards_share_the_same_byte_budget(self):
+        reference = CommandCardComposer(self.root, cache_size=0)
+        bounded = CommandCardComposer(self.root, cache_bytes=1024 * 1024)
+        for color in ('arts', 'buster', 'quick', 'arts'):
+            cached = bounded.compose(100, color)
+            uncached = reference.compose(100, color)
+            np.testing.assert_array_equal(cached.bgra, uncached.bgra)
+            np.testing.assert_array_equal(cached.mask, uncached.mask)
+            self.assertLessEqual(bounded.cache_info()['bytes'], bounded.cache_bytes)
+            self.assertGreater(bounded.cache_info()['bytes'], cached.nbytes)
+
     def test_corrupt_asset_reports_error(self):
         (self.root / '100/card_servant_1.png').write_bytes(b'bad png')
         with self.assertRaisesRegex(ValueError, 'BGRA'):
@@ -298,6 +333,32 @@ class ComposerTests(unittest.TestCase):
 
 
 class CompositionResourceTests(unittest.TestCase):
+    def test_cn_portraits_are_registered_overrides_of_existing_variants(self):
+        base = ROOT / 'assets/resource/base/image/CommandCards'
+        cn = ROOT / 'assets/resource/cn/image/CommandCards'
+        default = json.loads((base/'manifest').read_bytes())['servants']
+        manifest = json.loads((cn/'manifest').read_bytes())
+        self.assertEqual((manifest['schema_version'], manifest['region']), (1, 'CN'))
+        registered = set()
+        composer = CommandCardComposer(base)
+        for sid, entries in manifest['servants'].items():
+            variants = {e['file'] for e in default[sid]}
+            for entry in entries:
+                relative = entry['file']
+                self.assertIn(relative, variants)
+                self.assertNotIn(relative, registered)
+                registered.add(relative)
+                self.assertEqual(entry['source'], f'https://static.atlasacademy.io/CN/Servants/Commands/{relative}')
+                raw = (cn / relative).read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), entry['sha256'])
+                self.assertEqual(raw[25], 3)  # PNG palette
+                for region, root in [('CN', cn), ('JP', base)]:
+                    actual = composer._read(relative, region=region, expected=(256, 256))
+                    expected = cv2.imdecode(np.fromfile(root / relative, np.uint8), cv2.IMREAD_UNCHANGED)
+                    np.testing.assert_array_equal(actual, expected)
+        self.assertIn('702000/card_servant_3.png', registered)
+        self.assertEqual(registered, {p.relative_to(cn).as_posix() for p in cn.glob('[0-9]*/*.png')})
+
     def test_all_additional_images_are_verified_palette_pngs(self):
         for region,pack in [('JP','base'),('CN','cn')]:
             root = ROOT / f'assets/resource/{pack}/image/CommandCards/_composition'

@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 from . import coords
+from ..core.models import OLGA_TARGETS
 
+import os
 import time
 from platform_waits import is_android
 
@@ -45,29 +47,40 @@ class Executor:
         return True
 
     def _android_battle_tap(self, entry: str) -> bool:
-        """安卓战斗按钮采用经真机对照的按住时长，参数在 Pipeline 维护。"""
+        """攻击、指令卡和宝具默认按住 500 ms，启用自定义时长或后台加速时由安卓驱动补时。"""
         if self.ctx.tasker.stopping:
             return False
-        detail = self.ctx.run_task(entry)
+        # 旧版外壳仅在开启后台点击加速时下发 PI_CLIENT_FOCUS_TAP。
+        if os.environ.get("PI_CLIENT_BATTLE_TAP", os.environ.get("PI_CLIENT_FOCUS_TAP")) == "1":
+            # 与 TapHoldPolicy.BATTLE_CONTACT 配对。50 ms 后由驱动补足所选时长。
+            override = {entry: {"action": {"param": {"duration": 50, "contact": 9}}}}
+            detail = self.ctx.run_task(entry, pipeline_override=override)
+        else:
+            detail = self.ctx.run_task(entry)
         return bool(detail and detail.status.succeeded and not self.ctx.tasker.stopping)
 
-    def select_enemy(self, slot: int) -> bool:
+    def select_enemy(self, slot: int, *, double_row: bool = False) -> bool:
+        if slot in OLGA_TARGETS or double_row:
+            if self.ctx.tasker.stopping:
+                return False
+            entry = f"战斗_选择{OLGA_TARGETS[slot]}" if slot in OLGA_TARGETS else f"战斗_双排选择敌人{slot}"
+            detail = self.ctx.run_task(entry)
+            return bool(detail and detail.status.succeeded and not self.ctx.tasker.stopping)
         self._click(coords.ENEMY_POINT[slot])
         return True
 
     def cast_servant_skill(self, servant_slot: int, skill_index: int) -> bool:
-        self._click(coords.SERVANT_SKILL_CLICK[(servant_slot, skill_index)])
-        return True
+        return self._click(coords.SERVANT_SKILL_CLICK[(servant_slot, skill_index)])
 
     def select_skill_target(self, target_ally: int) -> bool:
         self._click(coords.SKILL_TARGET_ALLY[target_ally])
         return True
 
     def cast_master_skill(self, skill_index: int) -> bool:
-        self._click(coords.MASTER_SKILL_MENU_BTN)
+        if not self._click(coords.MASTER_SKILL_MENU_BTN):
+            return False
         time.sleep(_MASTER_SKILL_MENU_DELAY_S)
-        self._click(coords.MASTER_SKILL_CLICK[skill_index])
-        return True
+        return self._click(coords.MASTER_SKILL_CLICK[skill_index])
 
     def close_skill_use_dialog(self, detail=None) -> bool:
         """关闭点击 CD 技能后出现的"技能使用"提示窗（固定坐标）。"""
@@ -120,6 +133,6 @@ class Executor:
 
     # 注意：无 attack()——选完第 3 张卡自动发动；也没有令咒/圣晶石/氪金/抽卡入口
 
-    def _click(self, xy) -> None:
+    def _click(self, xy) -> bool:
         x, y = xy
-        self.controller.post_click(int(x), int(y)).wait()
+        return self.controller.post_click(int(x), int(y)).wait().succeeded

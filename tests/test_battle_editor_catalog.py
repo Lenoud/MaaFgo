@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "agent"))
-from battle_editor.catalog import _dimensions, build_catalog, resolve_media
+from battle_editor.catalog import _dimensions, build_catalog, build_initial_catalog, resolve_media
 
 SPEC = importlib.util.spec_from_file_location("editor_catalog_build", ROOT / "tools/build_battle_editor_catalog.py")
 builder = importlib.util.module_from_spec(SPEC)
@@ -27,6 +27,30 @@ WEBP_FIXTURES = [bytes.fromhex(raw) for raw in (
     "524946461e000000574542505650384c110000002f0180000007509e6654abff8188e87f0000",
     "524946465c00000057454250565038580a00000010000000010000020000414c504807000000005a5a5a5a5a5a00565038202e000000f001009d012a0200030000c01225880274ba01f800044c0000fefd2145ffcb3e7f0d9d4e7ff29545aa6dc5000000",
 )]
+
+
+class CurlImageTests(unittest.TestCase):
+    def test_curl_uses_resolved_executable_and_only_the_atlas_url(self):
+        executable = Path("curl.exe")
+        url = "https://static.atlasacademy.io/JP/SkillIcons/skill_1.png"
+
+        def download(args, **_kwargs):
+            output = Path(args[args.index("--output") + 1])
+            output.write_bytes(b"fixture")
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+
+        with (
+            tempfile.TemporaryDirectory() as cache,
+            patch.object(builder, "curl_executable", return_value=executable),
+            patch.object(builder.subprocess, "run", side_effect=download) as run,
+        ):
+            self.assertEqual(builder.curl_image(url, Path(cache), direct=True), b"fixture")
+            self.assertFalse(list(Path(cache).iterdir()))
+        args = run.call_args.args[0]
+        self.assertEqual(args[:3], ["curl", "--disable", "--globoff"])
+        self.assertEqual(args[-4:], ["--noproxy", "*", "--url", url])
+        self.assertEqual(run.call_args.kwargs["executable"], executable)
+        self.assertFalse(run.call_args.kwargs["shell"])
 
 
 class EditorCatalogTests(unittest.TestCase):
@@ -76,6 +100,7 @@ class EditorCatalogTests(unittest.TestCase):
         self.assertEqual(servant["image"], "/media/servant/f_1000.png")
         self.assertEqual(servant["skills"][0]["icon"], "/media/skill/skill_1.png")
         self.assertEqual(result["inventory"]["servants"], [100])
+        self.assertEqual(result["inventory"]["servantBondLevels"], {})
         self.assertTrue(result["inventory"]["servantsStatus"]["scanComplete"])
         self.assertFalse(result["inventory"]["equipsStatus"]["available"])
         equips = {e["id"]: e for e in result["equips"]}
@@ -86,6 +111,39 @@ class EditorCatalogTests(unittest.TestCase):
         self.assertIsNone(equips[901]["image"])
         self.assertEqual(equips[902]["name"], "未实装礼装")
         self.assertFalse(equips[902]["recognizable"])
+
+    def test_inventory_bond_levels_are_verified_and_keyed_by_canonical_id(self):
+        def row(sid, level, limit):
+            return {"id": sid, "bond_level": level, "bond_limit": limit}
+
+        for rows, expected in (
+            ([row("200", 0, 10)], {"100": 0}),
+            ([row(100, 15, 15), row(200, 15, 15)], {"100": 15}),
+            ([row(100, 0, None), row(200, 8, 10)], {"100": 8}),
+            ([row(100, 7, 10), row(200, 8, 10)], {}),
+            ([row(200, 8, 10), row(100, 7, 10)], {}),
+            ([row(100, 0, None), row(999, 9, 10)], {}),
+            *[([row(100, level, limit)], {}) for level, limit in (
+                (True, 10), ("9", 10), (-1, 10), (11, 10), (0, 0), (8, None), (16, 16),
+            )],
+        ):
+            self.write("config/Inventory/player_servants.json", {
+                "schema_version": 1, "kind": "servants", "scan_complete": True,
+                "catalog_complete": False, "count": len(rows), "servants": rows,
+            })
+            for build in (build_initial_catalog, build_catalog):
+                with self.subTest(rows=rows, build=build.__name__):
+                    self.assertEqual(build(self.root)["inventory"]["servantBondLevels"], expected)
+
+    def test_unverified_inventory_keeps_owned_filter_but_never_supplies_bond(self):
+        document = {"schema_version": 1, "kind": "servants", "scan_complete": True, "count": 1,
+                    "servants": [{"id": 200, "bond_level": 9, "bond_limit": 10}]}
+        for overrides in ({"scan_complete": False}, {"count": 2}, {"kind": "equips"}, {"schema_version": 2}):
+            with self.subTest(overrides=overrides):
+                self.write("config/Inventory/player_servants.json", document | overrides)
+                inventory = build_initial_catalog(self.root)["inventory"]
+                self.assertEqual(inventory["servants"], [100])
+                self.assertEqual(inventory["servantBondLevels"], {})
 
     def test_cost_index_exposes_zero_and_canonical_facts_without_expanding_selection(self):
         self.write("agent/custom/bond_completion_costs.json", {
@@ -99,7 +157,7 @@ class EditorCatalogTests(unittest.TestCase):
         self.assertFalse(equips[901]["recognizable"])
         self.assertFalse(equips[902]["recognizable"])
 
-    def test_bundled_cost_index_covers_every_canonical_servant_and_preserves_special_costs(self):
+    def test_bundled_cost_index_covers_every_selectable_servant_and_preserves_special_costs(self):
         catalog = build_catalog(ROOT)
         servants = {item["id"]: item for item in catalog["servants"]}
         costs = json.loads((ROOT / "agent/custom/bond_completion_costs.json").read_text(encoding="utf-8"))["servants"]
@@ -111,7 +169,7 @@ class EditorCatalogTests(unittest.TestCase):
                 self.assertGreaterEqual(servant["cost"], 0)
                 self.assertLessEqual(servant["cost"], 100)
                 self.assertEqual(servant["cost"], costs[str(sid)])
-        for sid, cost in ((1700100, 16), (705400, 16), (800100, 0), (1100100, 4)):
+        for sid, cost in ((705400, 16), (800100, 0), (1100100, 4)):
             self.assertEqual(servants[sid]["cost"], cost)
         # The stale Hassan record is a registered Flora form, not a third gap.
         self.assertNotIn(1002100, servants)
@@ -770,6 +828,15 @@ class EditorCatalogTests(unittest.TestCase):
 
 
 class BundledCatalogTests(unittest.TestCase):
+    def test_only_lore_grand_caster_solomon_is_hidden_from_both_catalogs(self):
+        for build in (build_initial_catalog, build_catalog):
+            with self.subTest(build=build.__name__):
+                servants = build(ROOT)["servants"]
+                ids = {row["id"] for row in servants}
+                self.assertNotIn(1700100, ids)
+                self.assertTrue({9935530, 2801200} <= ids)
+                self.assertNotIn("loreGrandCaster", {row["classKey"] for row in servants})
+
     def test_bundled_advanced_fields_keep_canonical_local_classifications(self):
         local = json.loads((ROOT / "agent/custom/servant_list.json").read_text(encoding="utf-8"))
         by_id = {int(item["id"]): item for item in local["servants"]}
@@ -824,7 +891,7 @@ class BundledCatalogTests(unittest.TestCase):
             expected_size = manifest["files"][expected_portrait] if expected_portrait else {}
             self.assertEqual((servant["portraitWidth"], servant["portraitHeight"]),
                              (expected_size.get("width"), expected_size.get("height")))
-            if servant["id"] in {1700100, 9935530}:
+            if servant["id"] == 9935530:
                 self.assertIsNone(servant["statusImage"])
             else:
                 self.assertIsNotNone(servant["statusImage"], servant["id"])
@@ -838,9 +905,9 @@ class BundledCatalogTests(unittest.TestCase):
         self.assertTrue(all(equip["image"] for equip in catalog["equips"]
                             if equip["common"] and equip["recognizable"]))
         self.assertEqual(sum(equip["common"] and equip["recognizable"]
-                             for equip in catalog["equips"]), 48)
+                             for equip in catalog["equips"]), 49)
         recognized = json.loads((ROOT / "agent/custom/equip_list.json").read_text(encoding="utf-8"))["equips"]
-        self.assertEqual(len(recognized), 1166)
+        self.assertEqual(len(recognized), 1182)
         expected_equip_ids = {int(row["id"]) for row in recognized
                               if any(resolve_media(ROOT, "equip", image) for image in row.get("images", []))}
         self.assertEqual({equip["id"] for equip in catalog["equips"] if equip["recognizable"]}, expected_equip_ids)
@@ -887,13 +954,13 @@ class BundledCatalogTests(unittest.TestCase):
                 record = next(row for row in local["equips"] if int(row["id"]) == item["id"])
                 self.assertEqual(record["important"], 0)
                 self.assertIsNotNone(resolve_media(ROOT, "equip", f"f_{item['id']}0.png"))
-        self.assertEqual(catalog["commonEquips"]["count"], 48)
+        self.assertEqual(catalog["commonEquips"]["count"], 49)
         self.assertEqual({item["id"] for item in catalog["equips"] if item["common"]},
                          {int(row["id"]) for row in local["equips"] if row.get("important") == 1})
         mash_portrait = next(item for item in catalog["equips"] if item["id"] == 9400970)
         self.assertTrue(mash_portrait["recognizable"] and mash_portrait["common"])
         self.assertEqual(mash_portrait["cost"], 5)
-        self.assertEqual(mash_portrait["supportRecognition"], {"limitBreak": False, "nonLimitBreak": False})
+        self.assertEqual(mash_portrait["supportRecognition"], {"limitBreak": True, "nonLimitBreak": False})
         journey = next(item for item in catalog["equips"] if item["id"] == 9400360)
         # 旅途的开始是四星特例，不能按普通四星礼装误计为9 COST。
         self.assertEqual(journey["cost"], 3)
@@ -912,6 +979,13 @@ class BundledCatalogTests(unittest.TestCase):
         record = next(row for row in local["equips"] if row["id"] == "9400180")
         self.assertEqual(record["important"], 0)
         self.assertEqual(record["images"], ["f_94001800.png"])
+
+        berserker_bond = next(item for item in catalog["equips"] if item["id"] == 9409790)
+        self.assertEqual((berserker_bond["collectionNo"], berserker_bond["name"], berserker_bond["cost"]),
+                         (2722, "无慈悲而无余地", 12))
+        self.assertTrue(berserker_bond["recognizable"] and berserker_bond["common"])
+        self.assertEqual(berserker_bond["image"], "/media/equip/f_94097900.png")
+        self.assertEqual(berserker_bond["supportRecognition"], {"limitBreak": True, "nonLimitBreak": True})
 
     def test_gudaguda_resources_include_battle_and_bond_equips_but_not_exp_cards(self):
         catalog = build_catalog(ROOT)
@@ -939,7 +1013,37 @@ class BundledCatalogTests(unittest.TestCase):
         for eid in (9809900, 9809910):
             self.assertNotIn(eid, local_by_id)
             self.assertFalse(equips[eid]["recognizable"])
-        self.assertEqual(catalog["commonEquips"]["count"], 48)
+
+    def test_christmas_2026_servants_costumes_and_extension_equips(self):
+        catalog = build_catalog(ROOT)
+        servants = {row["id"]: row for row in catalog["servants"]}
+        for sid, number, class_key, np_id, color in (
+            (306500, 488, "lancer", 306501, 1),
+            (506100, 489, "caster", 506101, 2),
+        ):
+            with self.subTest(servant=sid):
+                row = servants[sid]
+                self.assertEqual((row["collectionNo"], row["classKey"]), (number, class_key))
+                self.assertEqual((row["np"]["id"], row["np"]["cardType"]), (np_id, color))
+                self.assertEqual((len(row["skills"]), len(row["appendSkills"])), (3, 5))
+                self.assertEqual((row["portraitWidth"], row["portraitHeight"]), (358, 507))
+
+        roster = json.loads((ROOT / "agent/custom/servant_list.json").read_text(encoding="utf-8"))
+        images = ROOT / "assets/resource/base/image"
+        for sid, face in (("306500", "f_3065300.png"), ("600700", "f_6007300.png")):
+            self.assertIn(face, next(s for s in roster["servants"] if s["id"] == sid)["images"])
+            for folder in ("servant_face", "NarrowFigures"):
+                self.assertTrue((images / folder / face).is_file())
+            self.assertTrue((images / "ServantStatus" / sid / "status_servant_11.png").is_file())
+
+        equips = {row["id"]: row for row in catalog["equips"]}
+        for eid in (9409800, 9409810, 9409820, 9409830, 9312720, 9312730):
+            with self.subTest(equip=eid):
+                self.assertTrue(equips[eid]["recognizable"])
+                self.assertFalse(equips[eid]["common"])
+                for folder in ("list", "team"):
+                    self.assertTrue((images / "EquipFaces" / folder / f"f_{eid}0.png").is_file())
+                self.assertTrue((ROOT / "extras/support-ce/sources" / f"f_{eid}0.png").is_file())
 
     def test_bundled_servants_have_official_decks_and_media_hashes_match(self):
         directory = ROOT / "agent/battle_editor/data"

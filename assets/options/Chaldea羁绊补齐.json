@@ -11,6 +11,8 @@
           "label": "否",
           "pipeline_override": {
             "执行羁绊补齐自动编队": {
+              "pre_delay": 0,
+              "post_delay": 0,
               "attach": {
                 "bond_completion_enabled": false
               }
@@ -23,6 +25,7 @@
           "option": [
             "自动记忆",
             "补齐从者优先X星",
+            "Chaldea优先铺满礼装",
             "羁绊基础值",
             "使用本地从者库",
             "使用本地礼装库",
@@ -31,6 +34,8 @@
           ],
           "pipeline_override": {
             "执行羁绊补齐自动编队": {
+              "pre_delay": 200,
+              "post_delay": 200,
               "attach": {
                 "bond_completion_enabled": true
               }
@@ -137,6 +142,36 @@
             "执行羁绊补齐自动编队": {
               "attach": {
                 "preferred_rarity": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Chaldea优先铺满礼装": {
+      "type": "switch",
+      "label": "优先铺满礼装",
+      "description": "先比较预计羁绊收益。收益相同时，优先给更多自有从者装备羁绊礼装，可能补入较低星级从者。",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "No",
+          "label": "否",
+          "pipeline_override": {
+            "执行羁绊补齐自动编队": {
+              "attach": {
+                "prefer_full_equips": false
+              }
+            }
+          }
+        },
+        {
+          "name": "Yes",
+          "label": "是",
+          "pipeline_override": {
+            "执行羁绊补齐自动编队": {
+              "attach": {
+                "prefer_full_equips": true
               }
             }
           }

@@ -20,7 +20,7 @@ import main_story_action as story
 import free_quest_action as free
 from battle.core.models import FormationSlot
 from battle.runtime.bond_stop_state import BondStopStates, bond_stops
-from battle.runtime.formation_session import FormationSessions
+from battle.runtime.formation_session import FormationSessions, sessions, session_override
 
 
 class FakeClock:
@@ -85,6 +85,31 @@ class Context:
 
 
 class StateTests(unittest.TestCase):
+    def test_completed_or_intentionally_skipped_check_resets_consecutive_misses(self):
+        for recognized in ("page", "deferred_upgrade", "final_upgrade", "skipped", "new_task"):
+            with self.subTest(recognized=recognized):
+                state = BondStopStates()
+                token = state.begin(1)
+                for battle_number in (1, 2):
+                    state.battle_started(1, battle_number)
+                    self.assertEqual(state.record_incomplete_check(1, token, stop_message="", image=None),
+                                     (battle_number, None))
+                state.battle_started(1, 3, another_battle_planned=recognized == "deferred_upgrade")
+                if recognized == "page":
+                    state.start_observation(1, token, 0.0)
+                    # 即使观察未完成，这场也已经识别到羁绊结算页。
+                    self.assertEqual(state.record_incomplete_check(1, token, stop_message="", image=None), (0, None))
+                elif recognized == "deferred_upgrade":
+                    self.assertIsNotNone(state.defer(1, token, message=""))
+                elif recognized == "final_upgrade":
+                    self.assertIsNotNone(state.continue_last_upgrade(1, token, message=""))
+                elif recognized == "skipped":
+                    state.skip_check(1)
+                else:
+                    token = state.begin(1)
+                state.battle_started(1, 4)
+                self.assertEqual(state.record_incomplete_check(1, token, stop_message="", image=None), (1, None))
+
     def test_observation_reuses_zero_start_and_requires_a_started_window(self):
         state = BondStopStates()
         token = state.begin(1)
@@ -160,6 +185,180 @@ class StateTests(unittest.TestCase):
         bond_stops.finish(root)
 
 
+class BondActionSettlementTests(unittest.TestCase):
+    """按实际出击号位合并梦火、换人及停止证据。3 号位为助战。"""
+
+    def setUp(self):
+        self.ctx = Context(mode="off", root=8015)
+        self.config = self.ctx.nodes[action.CONFIG_NODE]["attach"]
+        self.addCleanup(bond_stops.finish, self.ctx.root)
+        self.hits = set()
+        self.ctx.run_recognition.side_effect = lambda name, image: NS(
+            hit=name in self.hits, best_result=NS(text="9"))
+
+    def start(self, *, flame=(), swap=(), maximum=True, nine=False, more=True, mapped=True):
+        plan = {}
+        if swap:
+            plan["maaBondRotation"] = dict(enabled=True, servantIds=[100100], slots=list(swap),
+                                           replaceMax=maximum, replaceNine=nine)
+        self.token = bond_stops.begin(self.ctx.root)
+        bond_stops.battle_started(self.ctx.root, 1, another_battle_planned=more)
+        if mapped:
+            bond_stops.set_formation(self.ctx.root, slots())
+        return bond_stops.start_rotation(self.ctx.root, plan, flame_slots=flame)
+
+    def inspect(self, *columns, nine=False):
+        self.hits.clear()
+        if columns:
+            self.hits.update(("羁绊结算-页面", "羁绊结算-任意MAX"))
+            self.hits.update(f"羁绊结算-第{n}栏MAX" for n in columns)
+        if nine:
+            self.hits.update(("羁绊结算-升级展示", "羁绊结算-升级到9"))
+        return action.inspect_bond_stop(self.ctx, frame())
+
+    def test_confirmed_stop_only_slot_precedes_every_action_without_reentry(self):
+        self.config.update(native_bond_stop_mode="all")
+        session = self.start(flame=(1, 2), swap=(2, 5))
+        stopped = self.inspect(1, 2, 4, 5)
+        self.assertEqual((stopped.reason, stopped.formation_slots, stopped.result_columns),
+                         ("bond_max", (6,), (5,)))
+        self.assertIn("整队不使用梦火、不换人", stopped.message)
+        self.assertFalse(session.pending)
+        self.assertIsNone(action.NativeBondRotationPending().analyze(self.ctx, NS()))
+        self.ctx.run_task.assert_not_called()
+
+    def test_same_capped_servant_does_not_force_reentry_or_hide_stop(self):
+        session = self.start(flame=(1,))
+        bond_stops.set_formation(self.ctx.root, [
+            FormationSlot(1, "identified", "100100", is_support=False), *slots()[1:]
+        ])
+        session.capped_ids[1] = 100100
+        self.assertIsNone(self.inspect(1))
+        self.assertFalse(session.pending)
+        self.ctx.run_recognition.assert_not_called()
+        self.config.update(native_bond_stop_mode="all")
+        self.assertEqual(self.inspect(1).formation_slots, (1,))
+        self.assertFalse(session.pending)
+
+    def test_maximum_and_nine_accumulate_in_either_order_and_survive_reentry(self):
+        self.config.update(native_bond_stop_mode="all", native_bond_nine_enabled=True)
+        for first in ("maximum", "nine", "together"):
+            with self.subTest(first=first):
+                session = self.start(flame=(1, 2), swap=(2, 5), nine=True)
+                self.ctx.run_recognition.reset_mock()
+                if first == "maximum":
+                    self.assertIsNone(self.inspect(1))
+                if first == "nine":
+                    self.assertIsNone(self.inspect(nine=True))
+                self.assertIsNone(self.inspect(1, 2, 4, nine=True))
+                self.assertIsNone(self.inspect(1, 2, 4, nine=True))
+                self.assertEqual(sum(c.args[0] == "羁绊结算-升级到9"
+                                     for c in self.ctx.run_recognition.call_args_list), 1)
+                self.assertIsNotNone(action.NativeBondUpgradeContinue().analyze(self.ctx, NS()))
+                self.assertIsNone(action.NativeBondUpgradeContinue().analyze(self.ctx, NS()))
+                self.assertIsNotNone(action.NativeBondRotationPending().analyze(self.ctx, NS()))
+                bond_stops.battle_started(self.ctx.root, 2, another_battle_planned=False)
+                self.assertTrue(session.nine_seen and session.max_seen)
+                self.assertEqual(session.max_slots, (1, 2, 5))
+                self.assertTrue(session.stop_nine)
+                self.assertEqual(session.stop_slots, (1, 2, 3, 4, 5, 6))
+                session.used.add(200)
+                session.clear_pending()
+                self.assertEqual((session.pending, session.nine_seen, session.max_seen, session.max_slots),
+                                 ("", False, False, ()))
+                self.assertEqual((session.used, session.flame_slots), ({200}, (1, 2)))
+        self.ctx.run_task.assert_not_called()
+
+    def test_late_stop_cancels_previous_action_on_another_slot(self):
+        self.config.update(native_bond_stop_mode="slot", native_bond_stop_slot=5,
+                           native_bond_nine_enabled=True)
+        session = self.start(flame=(1,))
+        self.assertIsNone(self.inspect(1))
+        self.assertTrue(session.pending)
+        self.assertEqual(self.inspect(nine=True).reason, "bond_nine")
+        self.assertFalse(session.pending)
+        session = self.start(flame=(1,), swap=(2,), nine=True)
+        self.assertIsNone(self.inspect(nine=True))
+        self.assertTrue(session.pending)
+        self.assertEqual(self.inspect(4).formation_slots, (5,))
+        self.assertFalse(session.pending)
+
+    def test_flame_only_never_guesses_slot_when_unmapped(self):
+        self.config.update(native_bond_stop_mode="slots", native_bond_stop_slot_5=True)
+        session = self.start(flame=(1,), mapped=False)
+        self.assertIsNone(self.inspect(1, 4))
+        self.assertTrue(session.max_seen)
+        self.assertEqual(session.stop_slots, (5,))
+        self.assertIsNone(session.max_slots)
+        bond_stops.set_formation(self.ctx.root, slots())
+        self.assertIsNone(self.inspect(1))
+        self.assertIsNone(session.max_slots)  # 不用一帧清晰的局部结果缩小此前不明的范围。
+        self.assertFalse(session.nine_seen)
+
+    def test_unconfirmed_late_evidence_cancels_every_pending_action(self):
+        self.config.update(native_bond_nine_enabled=True)
+        session = self.start(flame=(1,), swap=(2,))
+        self.assertIsNone(self.inspect(1, 2))
+        self.assertTrue(session.pending)
+        recognize = self.ctx.run_recognition.side_effect
+        self.ctx.run_recognition.side_effect = lambda name, img: (
+            None if name == "羁绊结算-升级到9" else recognize(name, img))
+        self.assertEqual(self.inspect(nine=True).reason, "bond_check_unconfirmed")
+        self.assertFalse(session.pending)
+        self.assertFalse(session.max_seen)
+        self.assertIsNone(action.NativeBondRotationPending().analyze(self.ctx, NS()))
+
+    def test_previous_ids_are_confirmed_own_slots_frozen_on_first_hit_only(self):
+        session = self.start(flame=(1, 2, 5))
+        roster = [
+            FormationSlot(1, "identified", "100100", is_support=False),
+            FormationSlot(2, "unknown", is_support=False, best_candidate_id="100200"),
+            FormationSlot(3, "identified", "100300", is_support=True),
+            FormationSlot(4, "empty", is_support=False),
+            dict(slot=5, status="identified", servant_id=100500, is_support=False),
+            dict(slot=6, status="identified", servant_id="100600", is_support=None),
+        ]
+        bond_stops.set_formation(self.ctx.root, roster)
+        self.assertNotIn("servant_id", bond_stops.formation(self.ctx.root)[0])
+        self.assertIsNone(self.inspect(1))
+        self.assertEqual(session.previous_ids, {1: 100100, 5: 100500})
+        bond_stops.clear_formation(self.ctx.root)
+        self.assertTrue(bond_stops.request_rotation(self.ctx.root, self.token, "bond_nine"))
+        bond_stops.battle_started(self.ctx.root, 2, another_battle_planned=True)
+        self.assertEqual(session.previous_ids, {1: 100100, 5: 100500})
+        session.clear_pending()
+        self.assertEqual(session.previous_ids, {})
+        self.assertTrue(bond_stops.request_rotation(self.ctx.root, self.token, "bond_max"))
+        self.assertEqual(session.previous_ids, {})
+
+    def test_short_party_maps_noncontiguous_columns_and_preserves_ambiguous_max(self):
+        for ambiguous in (False, True):
+            with self.subTest(ambiguous=ambiguous):
+                session = self.start(flame=(2, 3, 5))
+                bond_stops.set_formation(self.ctx.root, [
+                    dict(slot=i, status="identified" if i in (2, 3, 5) else "empty", is_support=i == 3)
+                    for i in range(1, 7)])
+                layout = None if ambiguous else (1, 4)
+                with patch.object(action, "short_result_columns", return_value=layout):
+                    self.assertIsNone(self.inspect(4))
+                self.assertTrue(session.max_seen)
+                self.assertEqual(session.max_slots, None if ambiguous else (5,))
+
+    def test_no_extra_recognition_for_support_only_or_final_round_unless_stopping(self):
+        for more, flame in ((True, (3,)), (False, (1,))):
+            session = self.start(flame=flame, more=more)
+            self.assertIsNone(self.inspect(1))
+            self.assertFalse(session.pending)
+            self.ctx.run_recognition.assert_not_called()
+        self.config.update(native_bond_stop_mode="all")
+        for more in (True, False):
+            session = self.start(flame=(1,), more=more)
+            if more:
+                action.skip_bond_check_for_restricted_formation(self.ctx)
+            self.assertEqual(self.inspect(1).reason, "bond_max")
+            self.assertFalse(session.pending)
+
+
 class GuardTests(unittest.TestCase):
     def setUp(self):
         bond_stops.finish(8001)
@@ -177,11 +376,100 @@ class GuardTests(unittest.TestCase):
         self.clock_context.stop()
         bond_stops.finish(8001)
 
+    def test_nine_uses_same_panel_and_ignores_max_slots_and_remaining_budget(self):
+        action.read_bond_page.return_value = False
+        for mode in ("off", "slot"):
+            for planned in (None, False, True):
+                with self.subTest(mode=mode, planned=planned):
+                    ctx = Context(mode=mode)
+                    ctx.nodes[action.CONFIG_NODE]["attach"]["native_bond_nine_enabled"] = True
+                    bond_stops.begin(ctx.root)
+                    bond_stops.battle_started(ctx.root, 1, another_battle_planned=planned)
+                    panel = frame(9)
+                    with patch.object(action, "read_bond_upgrade", return_value=True) as upgrade, \
+                         patch.object(action, "read_bond_nine", return_value=True) as ocr, \
+                         patch.object(action, "_slot_mapping", side_effect=AssertionError("slot lookup")):
+                        stopped = action.inspect_bond_stop(ctx, panel)
+                    self.assertEqual(stopped.reason, "bond_nine")
+                    self.assertEqual(stopped.formation_slots, ())
+                    self.assertIn("9级", stopped.message)
+                    upgrade.assert_called_once_with(ctx, panel)
+                    ocr.assert_called_once_with(ctx, panel)
+                    np.testing.assert_array_equal(stopped.image, panel)
+                    self.assertIsNone(ctx.current)
+                    self.assertIsNone(action.NativeBondUpgradeContinue().analyze(ctx, NS(image=panel)))
+
+    def test_only_nine_miss_does_not_retry_or_defer_and_checks_next_upgrade(self):
+        ctx = Context(mode="off")
+        ctx.nodes[action.CONFIG_NODE]["attach"]["native_bond_nine_enabled"] = True
+        action.read_bond_page.return_value = False
+        with patch.object(action, "read_bond_upgrade", return_value=True), \
+             patch.object(action, "read_bond_nine", side_effect=[False, True]) as ocr:
+            self.assertIsNone(action.inspect_bond_stop(ctx, frame(6)))
+            self.assertIsNone(action.inspect_bond_stop(ctx, frame(6)))
+            self.assertIsNone(bond_stops.deferred(ctx.root))
+            self.assertEqual(ocr.call_count, 1)
+            self.assertIsNotNone(action.NativeBondUpgradeContinue().analyze(ctx, NS(image=frame(6))))
+            self.assertEqual(action.inspect_bond_stop(ctx, frame(9)).reason, "bond_nine")
+            self.assertEqual(ocr.call_count, 2)
+        self.assertIsNone(ctx.current)
+        ctx.run_task.assert_not_called()
+
+    def test_only_nine_ignores_max_and_waits_for_panel_before_ocr(self):
+        ctx = Context(mode="off", frames=[frame(7), frame(9)])
+        ctx.nodes[action.CONFIG_NODE]["attach"]["native_bond_nine_enabled"] = True
+        action.read_bond_page.side_effect = lambda c, img: int(img[0, 0, 0]) == 1
+        with patch.object(action, "read_any_bond_max") as any_max, patch.object(action, "read_bond_max") as maxima, \
+             patch.object(action, "read_bond_upgrade", side_effect=lambda c, img: int(img[0, 0, 0]) == 9), \
+             patch.object(action, "read_bond_nine", return_value=True) as ocr:
+            stopped = action.inspect_bond_stop(ctx, frame())
+        self.assertEqual(stopped.reason, "bond_nine")
+        any_max.assert_not_called()
+        maxima.assert_not_called()
+        ocr.assert_called_once_with(ctx, ctx.current)
+        np.testing.assert_array_equal(stopped.image, frame(9))
+
+    def test_restricted_slots_leave_nine_enabled_and_reset_next_battle(self):
+        ctx = Context(mode="slot")
+        ctx.nodes[action.CONFIG_NODE]["attach"]["native_bond_nine_enabled"] = True
+        bond_stops.battle_started(ctx.root, 1)
+        action.skip_bond_check_for_restricted_formation(ctx)
+        self.assertEqual(action._settings(ctx), ("off", 6, True))
+        self.assertFalse(bond_stops.check_skipped(ctx.root))
+        bond_stops.battle_started(ctx.root, 2)
+        self.assertEqual(action._settings(ctx), ("slot", 6, True))
+        bond_stops.set_formation(ctx.root, slots())
+        with patch.object(action, "read_bond_max", return_value=(5,)), patch.object(action, "read_bond_nine") as ocr:
+            self.assertEqual(action.inspect_bond_stop(ctx, frame()).reason, "bond_max")
+            ocr.assert_not_called()
+
     def test_disabled_does_not_capture_or_inspect_a_page(self):
         ctx = Context(mode="off")
         self.assertIsNone(action.inspect_bond_stop(ctx, frame()))
         action.read_bond_page.assert_not_called()
         ctx.run_task.assert_not_called()
+
+    def test_intentional_skip_bypasses_both_checks_and_allows_upgrade(self):
+        ctx = Context(mode="slots")  # Empty selection would normally stop the task.
+        controller = Mock()
+        bond_stops.battle_started(ctx.root, 1)
+        bond_stops.skip_check(ctx.root)
+
+        result = action.inspect_victory_settlement(ctx, NS(ok=True, reason="victory"), controller)
+        self.assertIsNone(result)
+        action.check_settlement_bond_stop(ctx, frame(), controller=controller)
+        self.assertIsNotNone(action.NativeBondUpgradeContinue().analyze(ctx, NS(image=frame(9))))
+        self.assertIsNone(bond_stops.get(ctx.root))
+        action.read_bond_page.assert_not_called()
+        controller.post_screencap.assert_not_called()
+        ctx.run_task.assert_not_called()
+
+        bond_stops.battle_started(ctx.root, 2)
+        ctx.nodes[action.CONFIG_NODE]["attach"]["native_bond_stop_slot_3"] = True
+        bond_stops.set_formation(ctx.root, slots(support=1))
+        with patch.object(action, "read_bond_max", return_value=(2,)):
+            result = action.inspect_bond_stop(ctx, frame())
+        self.assertEqual((result.reason, result.formation_slots), ("bond_max", (3,)))
 
     def test_new_callback_gets_its_own_controller_once(self):
         first = Context(frames=[frame(2), frame(3)])
@@ -248,7 +536,7 @@ class GuardTests(unittest.TestCase):
     def test_default_all_known_max_stops_before_any_upgrade_deferral(self):
         ctx = self.multiselect(range(1, 7))
         bond_stops.battle_started(ctx.root, 1, another_battle_planned=True)
-        self.assertEqual(action._settings(ctx), ("all", 0))
+        self.assertEqual(action._settings(ctx), ("all", 0, False))
         with patch.object(action, "read_any_bond_max", return_value=True):
             self.assertEqual(action.inspect_bond_stop(ctx, frame()).reason, "bond_max")
         self.assertIsNone(bond_stops.deferred(ctx.root))
@@ -387,7 +675,7 @@ class GuardTests(unittest.TestCase):
         continuation = bond_stops.upgrade_continuation(ctx.root)
         controller = Mock()
         with patch.object(action, "read_bond_page", side_effect=AssertionError("finished upgrade was rechecked")), \
-             patch.object(action, "_reject_missed_bond_page", side_effect=AssertionError("finished upgrade reported as missed")):
+             patch.object(action, "_later_settlement_page", side_effect=AssertionError("finished upgrade reported as missed")):
             for marker in (2, 3):
                 self.assertIsNone(action.inspect_bond_stop(ctx, frame(marker)))
                 self.assertIsNone(action.inspect_victory_settlement(
@@ -424,7 +712,7 @@ class GuardTests(unittest.TestCase):
         ctx = self.multiselect(range(1, 7))
         bond_stops.battle_started(ctx.root, 1, another_battle_planned=True)
         bond_stops.clear_formation(ctx.root)
-        self.assertEqual(action._settings(ctx), ("all", 0))
+        self.assertEqual(action._settings(ctx), ("all", 0, False))
         action.read_bond_page.return_value = False
         with patch.object(action, "read_bond_upgrade", return_value=True), \
              tempfile.TemporaryDirectory() as tmp, \
@@ -546,7 +834,7 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(bond_stops.observation_complete(ctx.root))
         self.assertLessEqual(ctx.run_task.call_count, 6)
 
-    def test_observation_rejects_experience_or_loot_before_clicking(self):
+    def test_observation_skips_check_if_experience_or_loot_appears(self):
         for late_node in ("战斗_经验结算页", "战斗_战利品弹窗"):
             with self.subTest(late_node=late_node):
                 ctx = Context(frames=[frame(7), frame(8), frame(9)])
@@ -560,12 +848,12 @@ class GuardTests(unittest.TestCase):
                     patch.object(action, "read_bond_upgrade", return_value=False),
                 ):
                     result = action.inspect_bond_stop(ctx, frame(4))
-                self.assertEqual(result.reason, "bond_check_unconfirmed")
-                self.assertIn("本场无法补查", result.message)
-                np.testing.assert_array_equal(result.image, frame(4))
-                np.testing.assert_array_equal(result.latest_image, frame(8))
+                self.assertIsNone(result)
+                self.assertTrue(bond_stops.check_skipped(ctx.root))
+                self.assertIsNone(bond_stops.get(ctx.root))
                 self.assertEqual(len(ctx.frames), 1)
-                self.assertEqual([call.args[0] for call in ctx.run_task.call_args_list], ["observe", "observe"])
+                self.assertEqual([call.args[0] for call in ctx.run_task.call_args_list],
+                                 ["observe", "observe", action.SKIP_NOTICE_NODE])
                 self.assertFalse(bond_stops.observation_complete(ctx.root))
                 self.assertIsNone(bond_stops.deferred(ctx.root))
 
@@ -925,6 +1213,44 @@ class OuterLoopTests(unittest.TestCase):
     def tearDown(self):
         bond_stops.finish(8001)
 
+    def test_special_formation_pipeline_invalidates_reused_fallback_slots_and_skips_check(self):
+        ctx = Context(mode="slot")
+        token = sessions.begin(ctx.root)
+        self.addCleanup(sessions.finish, ctx.root, token)
+        ctx.override_pipeline(session_override(token))
+        revision = sessions.begin_update(ctx.root, token)
+        sessions.publish_verified(ctx.root, token, revision, slots(support=1))
+        sessions.set_support_fallback(ctx.root, token, True)
+        self.assertEqual(len(bond_stops.formation(ctx.root)), 6)
+
+        self.assertTrue(battle.MarkNativeFormationRestricted().run(ctx, NS()).success)
+        self.assertTrue(sessions.support_fallback(ctx.root, token))
+        self.assertIsNone(sessions.read(ctx.root, token)[0])
+        self.assertEqual(bond_stops.formation(ctx.root), ())
+        self.assertTrue(bond_stops.check_skipped(ctx.root))
+
+    def test_special_formation_pipeline_allows_any_max_without_a_formation_mapping(self):
+        for root, mode in enumerate(("all", "slots"), start=8101):
+            with self.subTest(mode=mode):
+                ctx = Context(mode=mode, root=root)
+                token = sessions.begin(ctx.root)
+                self.addCleanup(sessions.finish, ctx.root, token)
+                self.addCleanup(bond_stops.finish, ctx.root)
+                ctx.override_pipeline(session_override(token))
+                ctx.nodes[action.CONFIG_NODE]["attach"].update(
+                    {f"native_bond_stop_slot_{slot}": True for slot in range(1, 7)})
+                bond_stops.battle_started(ctx.root, 1)
+                self.assertTrue(battle.MarkNativeFormationRestricted().run(ctx, NS()).success)
+                self.assertFalse(bond_stops.check_skipped(ctx.root))
+
+                with patch.object(action, "read_bond_page", return_value=True), \
+                     patch.object(action, "read_any_bond_max", return_value=True) as read_any_max, \
+                     patch.object(action, "_slot_mapping") as map_slots:
+                    result = action.inspect_bond_stop(ctx, frame())
+                read_any_max.assert_called_once()
+                map_slots.assert_not_called()
+                self.assertEqual(result.reason, "bond_max")
+
     def test_after_battle_handoff_only_checks_confirmed_victory(self):
         for ok, reason, mode, expected in (
             (True, "victory", "all", True), (True, "defeat", "all", False),
@@ -958,18 +1284,43 @@ class OuterLoopTests(unittest.TestCase):
         self.assertEqual(ctx.run_task.call_args.args[0], "page_wait")
         ctx.wait_freezes.assert_not_called()
 
-    def test_front_result_without_bond_page_stops_unconfirmed_after_bound(self):
+    def test_front_result_without_bond_page_warns_once_and_continues(self):
         ctx = Context(frames=[frame(1), frame(9)])
-        with patch.object(action, "read_bond_page", return_value=False), \
-             patch.object(action, "save_bond_stop"):
-            result = action.inspect_victory_settlement(ctx, NS(ok=True, reason="victory"), ctx.tasker.controller)
-        self.assertEqual(result.reason, "bond_check_unconfirmed")
-        self.assertEqual(ctx.run_task.call_count, 2)
-        np.testing.assert_array_equal(result.image, frame(1))
-        np.testing.assert_array_equal(result.latest_image, frame(9))
+        ctx.clock = FakeClock()
+        ctx.nodes[action.GUARD_NODE]["attach"].update(page_wait_attempts=80, page_wait_timeout_ms=100)
+        victory = NS(ok=True, reason="victory")
+        with patch.object(action.time, "monotonic", ctx.clock), \
+             patch.object(action, "read_bond_page", return_value=False), \
+             patch.object(action, "save_bond_stop") as save:
+            self.assertIsNone(action.inspect_victory_settlement(ctx, victory, ctx.tasker.controller))
+            self.assertIsNone(action.inspect_victory_settlement(ctx, victory, ctx.tasker.controller))
+            self.assertIsNone(action.inspect_bond_stop(ctx, frame(9)))
+        save.assert_not_called()
+        self.assertEqual([call.args[0] for call in ctx.run_task.call_args_list],
+                         ["page_wait", "page_wait", action.SKIP_NOTICE_NODE])
+        notice = ctx.run_task.call_args.kwargs["pipeline_override"][action.SKIP_NOTICE_NODE]
+        message = notice["focus"]["Node.Action.Starting"]
+        self.assertIn("未能确认是否满羁绊", message)
+        self.assertIn("继续结算", message)
+        self.assertNotIn("超时", message)
+        self.assertTrue(bond_stops.check_skipped(ctx.root))
+        self.assertFalse(bond_stops.observation_complete(ctx.root))
+        self.assertIsNone(bond_stops.get(ctx.root))
         ctx.wait_freezes.assert_not_called()
+        bond_stops.battle_started(ctx.root, 2)
+        self.assertFalse(bond_stops.check_skipped(ctx.root))
+        with patch.object(action, "read_bond_page", return_value=True), \
+             patch.object(action, "read_any_bond_max", return_value=True):
+            self.assertEqual(action.inspect_bond_stop(ctx, frame(7)).reason, "bond_max")
 
-    def test_late_experience_or_loot_stops_without_click_or_max_inference(self):
+    def test_next_button_confirms_loot_without_an_experience_check(self):
+        ctx = Context()
+        ctx.run_recognition.return_value = NS(hit=True)
+        image = frame(7)
+        self.assertEqual(action._later_settlement_page(ctx, image), "战利品页")
+        ctx.run_recognition.assert_called_once_with("战斗_战利品弹窗", image)
+
+    def test_late_experience_or_loot_skips_with_a_bond_notice(self):
         for node, label in (("战斗_经验结算页", "经验结算页"), ("战斗_战利品弹窗", "战利品页")):
             with self.subTest(node=node):
                 bond_stops.finish(8001)
@@ -979,22 +1330,26 @@ class OuterLoopTests(unittest.TestCase):
                      patch.object(action, "read_any_bond_max") as maximum, \
                      patch.object(action, "save_bond_stop"):
                     result = action.inspect_victory_settlement(ctx, NS(ok=True, reason="victory"), ctx.tasker.controller)
-                self.assertEqual(result.reason, "bond_check_unconfirmed")
-                self.assertIn(label, result.message)
-                self.assertIn("本场无法补查", result.message)
+                self.assertIsNone(result)
+                self.assertIsNone(bond_stops.get(ctx.root))
+                self.assertTrue(bond_stops.check_skipped(ctx.root))
                 maximum.assert_not_called()
-                ctx.run_task.assert_not_called()
+                self.assertEqual(ctx.run_task.call_args.args, (action.SKIP_NOTICE_NODE,))
+                self.assertEqual(ctx.run_task.call_count, 1)
+                notice = ctx.run_task.call_args.kwargs["pipeline_override"][action.SKIP_NOTICE_NODE]
+                self.assertNotIn(label, notice["focus"]["Node.Action.Starting"])
 
-    def test_experience_appearing_during_wait_stops_before_more_waits(self):
+    def test_experience_appearing_during_wait_continues_without_more_waits(self):
         ctx = Context(frames=[frame(1), frame(2)])
         ctx.run_recognition.side_effect = lambda name, image: NS(
             hit=name == "战斗_经验结算页" and int(image[0, 0, 0]) == 2)
         with patch.object(action, "read_bond_page", return_value=False), \
              patch.object(action, "save_bond_stop"):
             result = action.inspect_victory_settlement(ctx, NS(ok=True, reason="victory"), ctx.tasker.controller)
-        self.assertEqual(result.reason, "bond_check_unconfirmed")
-        ctx.run_task.assert_called_once_with("page_wait")
-        np.testing.assert_array_equal(result.latest_image, frame(2))
+        self.assertIsNone(result)
+        self.assertTrue(bond_stops.check_skipped(ctx.root))
+        self.assertEqual([call.args[0] for call in ctx.run_task.call_args_list],
+                         ["page_wait", action.SKIP_NOTICE_NODE])
 
     def test_victory_handoff_recognizes_upgrade_before_bond_page_and_defers(self):
         ctx = Context(mode="slot", frames=[frame(1), frame(9)])
@@ -1041,6 +1396,43 @@ class OuterLoopTests(unittest.TestCase):
         self.assertEqual(ctx.run_task.call_count, 1)
         self.assertIn("条件达成停止", str(ctx.nodes["bbc弹窗信息输出"]))
         self.assertNotIn("共 3 场", str(ctx.nodes["bbc弹窗信息输出"]))
+
+    def test_repeat_treats_nine_as_success_and_does_not_start_another_battle(self):
+        ctx = Context(mode="off")
+        ctx.nodes[action.CONFIG_NODE]["attach"]["native_bond_nine_enabled"] = True
+
+        def child(*args, **kwargs):
+            bond_stops.latch(ctx.root, bond_stops.ensure(ctx.root), reason="bond_nine", message="升至9级")
+            return NS(status=NS(succeeded=True, failed=False), entry=args[0])
+
+        ctx.run_task.side_effect = child
+        with patch.object(repeat, "save_bond_stop", side_effect=lambda c: bond_stops.get(c.root)):
+            result = repeat.AutoBattleRepeatAction().run(ctx, NS(custom_action_param='{"battle_count":3}'))
+        self.assertTrue(result.success)
+        self.assertEqual(ctx.run_task.call_count, 1)
+        self.assertIn("升至9级", str(ctx.nodes["bbc弹窗信息输出"]))
+
+    def test_repeat_reports_third_miss_as_error_and_does_not_start_a_fourth_battle(self):
+        ctx = Context(frames=[frame(1), frame(2), frame(3)])
+        ctx.run_recognition.side_effect = lambda name, image: NS(hit=name == "战斗_经验结算页")
+        battle_entries = []
+
+        def run_node(name, **kwargs):
+            if name != action.SKIP_NOTICE_NODE:
+                battle_entries.append(name)
+                action.inspect_victory_settlement(ctx, NS(ok=True, reason="victory"), ctx.tasker.controller)
+            return NS(status=NS(succeeded=True, failed=False), entry=name)
+
+        ctx.run_task.side_effect = run_node
+        with patch.object(action, "_save_evidence", side_effect=lambda _, result: result):
+            result = repeat.AutoBattleRepeatAction().run(ctx, NS(custom_action_param='{"battle_count":4}'))
+        self.assertFalse(result.success)
+        self.assertEqual(len(battle_entries), 3)
+        stopped = bond_stops.get(ctx.root)
+        self.assertEqual(stopped.reason, "bond_check_unconfirmed")
+        self.assertEqual(stopped.battle, 3)
+        np.testing.assert_array_equal(stopped.image, frame(3))
+        self.assertIn("连续3场战斗未识别到羁绊结算界面", str(ctx.nodes["bbc弹窗信息输出"]))
 
     def test_story_and_free_settle_check_before_any_progress_input(self):
         for runner_type in (story.StoryRunner, free.FreeQuestRunner):

@@ -20,10 +20,11 @@ from battle.runtime.runtime import AutoBattleRuntime
 
 PLAN = BattlePlan((TurnPlan(servant_skills=(ServantSkillAction(1, 1),)),))
 ROSTER = ("300500", "605300", "504500", None, None, None)
-COOLDOWN_NODES = {
+SERVANT_CD_NODES = {
     config.SERVANT_SKILL_CD_NODE.format(servant_slot=slot, skill_index=index)
     for slot in (1, 2, 3) for index in (1, 2, 3)
-} | {config.MASTER_SKILL_CD_NODE.format(skill_index=index) for index in (1, 2, 3)}
+}
+COOLDOWN_NODES = SERVANT_CD_NODES | {config.MASTER_SKILL_CD_NODE.format(skill_index=index) for index in (1, 2, 3)}
 
 
 def runtime(plan=PLAN, *, known_roster=False):
@@ -53,7 +54,7 @@ def cooldown_calls(run):
 
 
 class PlannedCooldownTests(unittest.TestCase):
-    def test_plan_skips_all_cooldowns_but_keeps_identity_enemy_and_empty_slot_checks(self):
+    def test_default_plan_skips_cooldowns_and_enemies_but_keeps_identity_and_empty_slot_checks(self):
         run = runtime(known_roster=True)
         state = run._observe()
         self.assertEqual(cooldown_calls(run), [])
@@ -61,9 +62,10 @@ class PlannedCooldownTests(unittest.TestCase):
         self.assertEqual([(servant.slot, servant.servant_id) for servant in state.servants],
                          [(1, ROSTER[0]), (3, ROSTER[2])])
         self.assertIsNone(run.roster_servant_ids[1])
-        self.assertEqual([(enemy.slot, enemy.targeted) for enemy in state.enemies], [(1, True)])
+        self.assertEqual(state.enemies, ())
         action, skipped = skip_unusable_servant_skills(run.decider.decide(state), state, run.profile)
         self.assertEqual(skipped, ())
+        self.assertIsNone(action.target_enemy)
         self.assertEqual(action.servant_skills, PLAN.turns[0].servant_skills)
         self.assertTrue(all(skill.available for servant in state.servants for skill in servant.skills))
         self.assertTrue(all(skill.available for skill in state.master_skills))
@@ -82,12 +84,13 @@ class PlannedCooldownTests(unittest.TestCase):
                 run = runtime(plan)
                 run._turn_index = turn
                 state = run._observe()
-                self.assertEqual({call.args[0] for call in cooldown_calls(run)}, COOLDOWN_NODES)
+                self.assertCountEqual([call.args[0] for call in cooldown_calls(run)], SERVANT_CD_NODES)
                 self.assertFalse(state.servants[0].skills[0].available)
-                self.assertFalse(state.master_skills[0].available)
+                self.assertIsNone(state.master_skills[0].available)
+                self.assertIn("master_skill[1].available", state.unknown_fields)
                 action = run.decider.decide(state, turn_index=turn)
-                self.assertNotIn(ServantSkillAction(1, 1), action.servant_skills)
-                self.assertIn(ServantSkillAction(1, 2), action.servant_skills)
+                self.assertNotIn(ServantSkillAction(1, 1, target_ally=1), action.servant_skills)
+                self.assertIn(ServantSkillAction(1, 2, target_ally=1), action.servant_skills)
 
     def test_opening_wait_reads_real_cd_then_plan_resumes_without_reusing_cd(self):
         run = runtime()
@@ -110,7 +113,7 @@ class PlannedCooldownTests(unittest.TestCase):
         run._turn_index = 1
         state = run._observe()
         calls = cooldown_calls(run)
-        self.assertEqual(len(calls), 12)
+        self.assertEqual(len(calls), 9)
         self.assertTrue(all(call.args[1] is not planned_frame for call in calls))
         self.assertFalse(state.servants[0].skills[0].available)
 
@@ -122,7 +125,9 @@ class PlannedCooldownTests(unittest.TestCase):
 
     def test_deferred_cd_read_preserves_identity_enemies_and_missing_slots_on_same_frame(self):
         run = runtime(known_roster=True)
-        state = replace(run._observe(), unknown_fields=("servant[1].skill[1].available", "other_unknown"))
+        state = replace(run._observe(enemy_slots=(1,)),
+                        unknown_fields=("servant[1].skill[1].available", "other_unknown"))
+        self.assertEqual([(enemy.slot, enemy.targeted) for enemy in state.enemies], [(1, True)])
         frame = run._observation_image
         run.ctx.run_recognition.reset_mock()
         observed = perception.read_skill_cooldowns(run.ctx, frame, state)

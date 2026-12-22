@@ -28,6 +28,7 @@ from formation_action import (
     AutoFormationFromChaldea,
     _read_image,
 )
+from inventory_lock import inventory_lock
 import mfaalog
 from platform_waits import platform_timeout
 
@@ -646,6 +647,8 @@ class BuildPlayerInventory(AutoFormationFromChaldea):
             ])
             for name in names:
                 template = self._read_first_template(self.equip_list_dirs, name)
+                if template is None and name == f"f_{item['id']}0.png":
+                    template = self._load_external_equip_template(item["id"], "list")
                 if template is None:
                     continue
                 if template.shape[:2] != (EQUIP_TEMPLATE_SIZE[1], EQUIP_TEMPLATE_SIZE[0]):
@@ -1141,6 +1144,8 @@ class BuildPlayerInventory(AutoFormationFromChaldea):
                     "class": source.get("class", ""),
                     "rarity": source.get("rarity"),
                     "bond": source.get("bond", {}),
+                    "bond_level": 0,
+                    "bond_limit": None,
                     "matched_template": hit[2],
                     "match_score": round(float(hit[0]), 4),
                 }
@@ -1162,6 +1167,7 @@ class BuildPlayerInventory(AutoFormationFromChaldea):
         return {
             "schema_version": 1,
             "kind": kind,
+            "source": "scan",
             "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "scan_complete": True,
             "catalog_complete": not missing,
@@ -1185,7 +1191,8 @@ class BuildPlayerInventory(AutoFormationFromChaldea):
                 file.write("\n")
                 file.flush()
                 os.fsync(file.fileno())
-            os.replace(temporary, path)
+            with inventory_lock(os.path.dirname(path)):
+                os.replace(temporary, path)
         except Exception:
             try:
                 os.unlink(temporary)

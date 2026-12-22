@@ -41,8 +41,8 @@ def read_number(text):
 
 
 def read_level(text):
-    value = unicodedata.normalize("NFKC", str(text))
-    match = re.search(r"(?:Lv\.?\s*)?(\d{1,3})\s*/\s*(\d{1,3})", value, re.I)
+    value = unicodedata.normalize("NFKC", str(text)).strip()
+    match = re.fullmatch(r"(?:(?:Lv\.?|等级|等級)\s*)?([0-9]{1,3})\s*/\s*([0-9]{1,3})", value, re.I)
     if not match:
         return None
     current, maximum = map(int, match.groups())
@@ -103,6 +103,8 @@ class ExpballConfig:
     ball_star: int
     eat3: bool
     eat4: bool
+    max_material_batches: int
+    max_ce_qp: int
     draw_fp: bool
     draw_batch: int
     direction: str
@@ -121,10 +123,12 @@ class ExpballConfig:
     levelup: bool
     level_servant_id: str
     target_level: int
+    recommended_materials: bool = False
 
     @classmethod
     def parse(cls, attach):
         defaults = dict(mode="normal", make_ball=True, ball_star=1, eat3=False, eat4=False,
+                        max_material_batches=10, max_ce_qp=100000,
                         draw_fp=False, draw_batch=10, direction="left", max_draw_batches=50,
                         friend_points_reserve=0, max_cycles=200, stop_targets=False,
                         store4=False, store5=False, store_balls=False, sell_servants=False,
@@ -134,10 +138,21 @@ class ExpballConfig:
         for key, default in defaults.items():
             if isinstance(default, bool):
                 values[key] = boolean(values[key], key)
+        try:
+            values["recommended_materials"] = boolean(
+                attach.get("recommended_materials", False), "「满破后使用推荐素材」"
+            )
+        except ExpballConfigError:
+            raise ExpballConfigError(
+                "无法读取「满破后使用推荐素材」的设置，无法确定如何选择素材。"
+                "请在该选项中重新选择「启用」或「不启用」。"
+            ) from None
         for key, low, high in (("ball_star", 1, 2), ("draw_batch", 10, 100),
                                ("max_draw_batches", 1, 9999), ("friend_points_reserve", 0, 999999999),
                                ("max_cycles", 1, 9999), ("target_level", 0, 120)):
             values[key] = integer(values[key], key, low, high)
+        values["max_material_batches"] = integer(values["max_material_batches"], "「最多礼装强化批次」", 0, 9999)
+        values["max_ce_qp"] = integer(values["max_ce_qp"], "「礼装强化总QP上限」", 0, 999999999)
         if values["draw_batch"] not in (10, 100):
             raise ExpballConfigError("每批抽取数量只能为10或100")
         if values["mode"] not in ("normal", "test_servant") or values["direction"] not in ("left", "right"):

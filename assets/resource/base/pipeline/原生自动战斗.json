@@ -1,7 +1,7 @@
 {
   "连续出击-记录初始编队": {
     "max_hit": 1,
-    "doc": "仅原生会话通过session_override挂在连续出击_继续的成功点击之后。保存任务内初始编队，下一场用助战action实际匹配并点击的从者替换唯一助战位；不沿用战斗中的换人/退场位置。不明确助战标记、首个/随机/NPC助战或重新编队时丢弃沿用证据，由编队确认页重新采集。这里不操作游戏界面。2026-11-05国服阿尔西亚山MaaMCP两场实测：初始助战位1，实际再次选中704700后自有2至6位证据逐项相同，第二场source=continuous_support_selection，无initial_formation=none；两场7/6回合胜利并返回活动地图。",
+    "doc": "仅原生会话通过session_override挂在连续出击_继续的成功点击之后。保存任务内初始编队，下一场用实际选中的从者替换唯一助战位。首个助战直接进入战斗时，确认战斗主界面后为羁绊结算沿用自有从者号位。助战位置不明确或重新编队时，由编队确认页采集实际阵容。这里不操作游戏界面。2026-11-05国服阿尔西亚山MaaMCP两场实测：初始助战位1，实际再次选中704700后自有2至6位证据逐项相同，第二场source=continuous_support_selection，无initial_formation=none；两场7/6回合胜利并返回活动地图。",
     "action": {
       "type": "Custom",
       "param": {"custom_action": "remember_continuous_formation"}
@@ -71,7 +71,7 @@
     "on_error": []
   },
   "原生自动战斗-羁绊停止配置": {
-    "doc": "羁绊停止独立配置。多选号位使用slot_1至slot_6布尔标记；全选按任意自有从者检测，部分选择按可信编队排除助战和空位后映射。旧all/slot参数保留兼容。",
+    "doc": "升到9级检查任意自有从者，与满羁绊条件取或。多选号位使用slot_1至slot_6布尔标记；全选按任意自有从者检测，部分选择按可信编队排除助战和空位后映射。旧all/slot参数保留兼容。",
     "attach": {
       "native_bond_stop_mode": "off",
       "native_bond_stop_slot": 0,
@@ -80,13 +80,14 @@
       "native_bond_stop_slot_3": false,
       "native_bond_stop_slot_4": false,
       "native_bond_stop_slot_5": false,
-      "native_bond_stop_slot_6": false
+      "native_bond_stop_slot_6": false,
+      "native_bond_nine_enabled": false
     }
   },
   "原生自动战斗-高级策略配置": {
-    "doc": "所有原生自动战斗共享的高级策略来源和手动配置。默认值由运行时共用策略模块提供；default/editor模式不读取隐藏的手动字段。独立attach配置不随编队或多次战斗重写action参数而丢失。",
+    "doc": "所有原生自动战斗共享的高级策略来源和手动配置。默认读导入方案的策略，未导入或方案缺少高级策略时使用运行时内置默认值。default/editor模式不读取隐藏的手动字段。独立attach配置不随编队或多次战斗重写action参数而丢失。",
     "attach": {
-      "native_battle_strategy_source": "default",
+      "native_battle_strategy_source": "editor",
       "native_battle_config": {}
     }
   }

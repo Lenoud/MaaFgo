@@ -15,11 +15,20 @@ from typing import Optional, Tuple
 from .enums import CardColor, PrimitiveKind, Scene
 
 SCHEMA_VERSION = 2
+# 按血条排列从左到右编号：单排或第二排 1..3，第一排 4..6。
+REGULAR_ENEMY_SLOTS = (1, 2, 3, 4, 5, 6)
+# 戴冠战 EX1 地属性按游戏中的部位名编号，画面右侧为 L，左侧为 R。
+OLGA_TARGETS = {7: "奥尔加玛丽角L", 8: "奥尔加玛丽角R", 9: "奥尔加玛丽本体"}
+ENEMY_SLOTS = (*REGULAR_ENEMY_SLOTS, *OLGA_TARGETS)
 
 
 def is_slot(value: object, low: int, high: int) -> bool:
     """Return whether ``value`` is an integer within ``[low, high]`` (inclusive)."""
     return type(value) is int and low <= value <= high
+
+
+def is_enemy_slot(value: object) -> bool:
+    return is_slot(value, ENEMY_SLOTS[0], ENEMY_SLOTS[-1])
 
 
 @dataclass(frozen=True)
@@ -36,6 +45,8 @@ class Confidence:
 REQUIRED_FRAME_COUNT = 1
 VERIFIED_FORMATION_SOURCE = "chaldea_formation_verified"
 CONTINUOUS_FORMATION_SOURCE = "continuous_support_selection"
+UNCONFIGURED_RESERVE_REASON = "unconfigured_reserve"
+DEFERRED_FORMATION_SLOT_REASON = "unused_plan_reserve"
 
 
 @dataclass(frozen=True)
@@ -99,6 +110,15 @@ class InitialFormation:
 
 
 @dataclass(frozen=True)
+class FaceCardFallback:
+    """合成匹配未通过时的诊断信息。没有候选模板时无分数和分差。"""
+    score: float | None
+    margin: float | None
+    template: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class CommandCard:
     """下排面卡。"""
     ui_slot: int                     # 1..5
@@ -112,6 +132,9 @@ class CommandCard:
     owner_reason: str = ""
     can_attack: bool = True          # 封印/无法行动的面卡仍可选作回合占位
     blocked_reason: str = ""
+    crit_percent: int | None = None  # 画面显示的暴击率，无法确认时为 None
+    # 未通过的候选不参与卡牌比较、归属置信度或出卡决策。
+    fallback_match: FaceCardFallback | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -125,6 +148,7 @@ class NpCard:
     owner_servant_id: str | None = None
     owner_confidence: Confidence = field(default_factory=lambda: Confidence(0.0))
     owner_template: str = ""
+    color: CardColor | None = None   # 实际卡面颜色，无法识别时为 None
 
 
 @dataclass(frozen=True)
@@ -140,14 +164,16 @@ class ServantState:
     skills: Tuple[SkillState, SkillState, SkillState]
     confidence: Confidence
     servant_id: str | None = None
+    has_attack_np: bool = False
 
 
 @dataclass(frozen=True)
 class EnemyState:
-    slot: int
+    slot: int                          # ENEMY_SLOTS
     alive: bool
     targeted: bool
     confidence: Confidence
+    double_row: bool = False
 
 
 @dataclass(frozen=True)
@@ -195,13 +221,22 @@ class ActorBinding:
 class PlannedCard:
     """攻略中的出卡意图；面卡位置由当前截图的从者归属与卡色解析。
 
-    Maa 默认普通卡占位使用 SELECT_CARD、servant_slot=0、color=None，
-    保留此出卡位置，交由现有面卡策略补齐。
+    servant_slot=0 表示不指定从者。SELECT_NP 匹配任意可用宝具，
+    SELECT_CARD 按 color 匹配任意从者的面卡，color=None 则按默认策略补位。
     """
     kind: PrimitiveKind
     servant_slot: int
     color: CardColor | None = None
     actor: ActorBinding | None = None
+
+    @property
+    def any_servant(self) -> bool:
+        return is_slot(self.servant_slot, 0, 0) and (
+            self.kind is PrimitiveKind.SELECT_NP or (
+                self.kind is PrimitiveKind.SELECT_CARD
+                and self.color in (CardColor.BUSTER, CardColor.ARTS, CardColor.QUICK)
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -209,7 +244,7 @@ class ServantSkillAction:
     servant_slot: int             # 1..3
     skill_index: int              # 1..3
     target_ally: Optional[int] = None   # 1..3
-    target_enemy: Optional[int] = None  # 1..3，施放此技能前切换敌方目标
+    target_enemy: Optional[int] = None  # ENEMY_SLOTS，施放此技能前切换敌方目标
     actor: ActorBinding | None = None
 
 
@@ -217,7 +252,7 @@ class ServantSkillAction:
 class MasterSkillAction:
     skill_index: int              # 1..3
     target_ally: Optional[int] = None   # 1..3
-    target_enemy: Optional[int] = None  # 1..3，施放此技能前切换敌方目标
+    target_enemy: Optional[int] = None  # ENEMY_SLOTS，施放此技能前切换敌方目标
 
 
 @dataclass(frozen=True)
@@ -243,6 +278,10 @@ class TurnPlan:
     target_enemy: Optional[int] = None   # 需要选中的敌人目标
     skill_sequence: Tuple[ServantSkillAction | MasterSkillAction | OrderChangeAction | RetireAction, ...] = ()
     card_sequence: Tuple[PlannedCard, ...] = ()
+    # 仅主回合可以挂额外回合。每个额外回合单独消费自己的特殊选择，
+    # 跳过整个分支或其中一部分都不会改变主线 BattlePlan 的选择顺序。
+    extra_turns: Tuple[TurnPlan, ...] = ()
+    special_choices: SpecialSkillChoices = SpecialSkillChoices()
 
 
 @dataclass(frozen=True)

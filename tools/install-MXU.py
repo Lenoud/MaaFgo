@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import csv
 import shutil
 import sys
 import json
@@ -77,10 +78,13 @@ def validate_editor_bundle(root, *, packaged=False):
         "agent/battle_editor/__init__.py", "agent/battle_editor/main.py",
         "agent/battle_editor/launcher.py", "agent/battle_editor/server.py",
         "agent/battle_editor/catalog.py", "agent/battle_editor/storage.py",
-        "agent/support_ce.py",
+        "agent/support_ce.py", "agent/inventory_lock.py",
+        "agent/battle_editor/capture_inventory.py", "agent/battle_editor/inventory_storage.py",
         "agent/battle_editor/validation.py", "agent/battle_editor/bond_optimizer.py",
         "agent/battle_editor/special_choices.py", "agent/battle/core/special_skills.py",
         "agent/battle/core/advanced_strategy.py",
+        "agent/battle/data/chaldea_roster.py", "agent/battle/data/extra_turns.py",
+        "agent/battle/data/support_forms.py",
         "agent/battle_editor/equip_filters.py",
         "agent/battle_editor/np_cards.py", "agent/battle_editor/np_card_metadata.py",
         "agent/battle_editor/screenshot_import.py", "agent/battle/perception/formation_candidates.py",
@@ -88,10 +92,15 @@ def validate_editor_bundle(root, *, packaged=False):
         "agent/battle_editor/share_image.py",
         "agent/battle_editor/chaldea_image.py",
         "agent/battle_editor/common_teams.py",
+        "agent/battle_editor/ai_team/http.py", "agent/battle_editor/ai_team/chat.py",
+        "agent/battle_editor/ai_team/chat_tools.py", "agent/battle_editor/ai_team/settings.py",
+        "agent/battle_editor/ai_team/mxu_tasks.py",
+        "agent/battle_editor/ai_team/openai_compat.py", "agent/battle_editor/ai_team/mxu_secret.py",
+        "docs/AI组队使用说明.md",
         "agent/battle_editor/bbc_import.py", "agent/chaldea/bbc_importer.py", "agent/chaldea/bbc_special_skills.py", "agent/chaldea/servant_types.py",
         "agent/custom/battle_editor_action.py", "agent/custom/bond_matcher.py",
         "agent/chaldea/servant_aliases.py", "agent/battle/card_composer.py",
-        "agent/battle/perception/composed_card.py",
+        "agent/battle/perception/composed_card.py", "agent/battle/perception/wave.py",
         "打开编队编辑器.cmd", "docs/HTML编队与战斗逻辑工具使用说明.md",
     ):
         required(root / relative)
@@ -100,6 +109,8 @@ def validate_editor_bundle(root, *, packaged=False):
                      "agent/custom/bond_completion_costs.json"):
         document(root / relative)
     catalog = document(data / "catalog.json")
+    document(data / "ai_team_planner.json")
+    document((root if packaged else root / "assets") / "options/AI组队.json")
     mystic_codes = document(root / "agent/custom/mystic_code_data.json")
     records = mystic_codes.get("mysticCodes")
     if mystic_codes.get("schemaVersion") != 1 or not isinstance(records, list) or not records:
@@ -196,6 +207,49 @@ def install_deps():
     )
 
 
+def install_python():
+    if sys.platform != "win32":
+        return
+
+    source = working_dir / "install" / "python"
+    target = install_path / "python"
+    site_packages = Path("Lib/site-packages")
+    wheel_bin = source / site_packages / "maa" / "bin"
+    records = list((source / site_packages).glob("maafw-*.dist-info/RECORD"))
+    if (not (source / "python.exe").is_file() or not (wheel_bin / "MaaFramework.dll").is_file()
+            or len(records) != 1):
+        raise RuntimeError("未找到内嵌 Python 或 maafw 运行库。请先安装 Windows 打包依赖，再重新构建。")
+    if (target / site_packages / "maa" / "bin").exists():
+        raise RuntimeError("打包输出中仍有旧版 Python MaaFramework 运行库。请使用空的输出目录重新构建。")
+
+    def digest(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").digest()
+
+    shared_bin = install_path / "maafw"
+    for wheel_file in sorted(wheel_bin.rglob("*")):
+        if not wheel_file.is_file():
+            continue
+        relative = wheel_file.relative_to(wheel_bin)
+        shared_file = shared_bin / relative
+        if not shared_file.is_file() or digest(wheel_file) != digest(shared_file):
+            raise RuntimeError(
+                f"两份 MaaFramework 的 {relative.as_posix()} 缺失或内容不一致，无法合并。"
+                "请使用同一版本的 Windows 原生发行包和 Python wheel，再重新构建。"
+            )
+
+    def ignore_wheel_bin(directory, _names):
+        return {"bin"} if Path(directory) == wheel_bin.parent else ()
+
+    with records[0].open(encoding="utf-8", newline="") as stream:
+        remaining = [row for row in csv.reader(stream) if row and not row[0].startswith("maa/bin/")]
+
+    shutil.copytree(source, target, ignore=ignore_wheel_bin, dirs_exist_ok=True)
+    with (target / records[0].relative_to(source)).open("w", encoding="utf-8", newline="") as stream:
+        csv.writer(stream, lineterminator="\n").writerows(remaining)
+    shutil.copy2(Path(__file__).with_name("mxu_sitecustomize.py"), target / site_packages / "sitecustomize.py")
+
+
 def install_resource():
     validate_editor_bundle(working_dir)
     # 配置 OCR 模型
@@ -270,10 +324,9 @@ def install_chores():
     if announcement.exists():
         shutil.copy2(announcement, install_path)
 
-    editor_doc = working_dir / "docs" / "HTML编队与战斗逻辑工具使用说明.md"
-    if editor_doc.is_file():
-        (install_path / "docs").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(editor_doc, install_path / "docs" / editor_doc.name)
+    (install_path / "docs").mkdir(parents=True, exist_ok=True)
+    for name in ("HTML编队与战斗逻辑工具使用说明.md", "AI组队使用说明.md"):
+        shutil.copy2(working_dir / "docs" / name, install_path / "docs" / name)
 
 
 def install_agent():
@@ -314,6 +367,7 @@ def install_bbcdll():
 
 if __name__ == "__main__":
     install_deps()
+    install_python()
     install_resource()
     install_chores()
     install_agent()

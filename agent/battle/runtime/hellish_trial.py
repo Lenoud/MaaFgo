@@ -378,6 +378,17 @@ class HellishTrialDecider:
             raise TrialStrategyError("trial_preparation_requires_final_bar", f"{label}被标记为末条预备回合，但当前没有确认第四条血，不能跳过收尾守卫。请核对实际血条及 maaTrialStrategy.finalBarPreparationTurns；它按方案回合从1编号，不是游戏TURN，中途裁剪方案后须重新编号并导入。")
         if turn is None:
             raise TrialStrategyError("trial_preparation_plan_missing", f"{label}没有实际回合配置，无法作为末条预备回合。请在编辑器补齐该回合，或从 maaTrialStrategy.finalBarPreparationTurns 删除此编号后重新导入。")
+        if any(card.any_servant for card in turn.card_sequence):
+            instruction = (
+                '请在“检查与保存”的“查看 / 编辑原始 JSON”中，为该回合保留第一张非AE从者的攻击宝具，'
+                '将第二、三张都设为 {"isAuto": true}。'
+                if self.config.final_bar_preparation_mode == "charge_cleanser"
+                else '请在“回合逻辑”的“出卡顺序”中为三张卡指定具体从者和卡种。'
+            )
+            raise TrialStrategyError("trial_preparation_any_servant_forbidden", (
+                f"{label}的末条预备使用了“任意从者”，无法确认预备卡片的归属。"
+                f"{instruction}保存后重新导入。"
+            ))
         if self.config.final_bar_preparation_mode == "charge_cleanser":
             cards = turn.card_sequence
             if (len(cards) != 3 or cards[0].kind is not PrimitiveKind.SELECT_NP
@@ -702,13 +713,16 @@ class HellishTrialDecider:
             return self.inner.decide(state, turn_index)
         if not self.observed:
             raise TrialStrategyError("trial_phase_not_observed", "尚未识别当前敌人职阶，无法确定血条策略。请保持主战斗或选卡页面，确认无遮挡后重试。")
-        fixed_positions, fixed_prefix = [], []
+        fixed_positions, fixed_prefix, wildcard_positions = [], [], {}
         if turn and turn.card_sequence:
             if len(turn.card_sequence) > 3:
                 raise TrialStrategyError("trial_too_many_fixed_cards", "该回合安排了超过三张卡，无法提交。请在“宝具与色卡”中保留最多三项后重新导入。")
             used = set()
-            for planned in turn.card_sequence:
-                if planned.kind is PrimitiveKind.SELECT_NP:
+            for index, planned in enumerate(turn.card_sequence):
+                if planned.any_servant:
+                    wildcard_positions[index] = planned
+                    pick = None
+                elif planned.kind is PrimitiveKind.SELECT_NP:
                     pick = self._fixed_np(state, planned.servant_slot, planned.actor)
                 else:
                     candidates = [card for card in state.cards
@@ -730,6 +744,7 @@ class HellishTrialDecider:
             raise TrialStrategyError("trial_duplicate_fixed_card", "该回合重复安排了同一张宝具卡，无法提交。请在“宝具与色卡”中删除重复项后重新导入。")
         result = propose_cards(state, self.progress, fixed_positions=fixed_positions,
                                fixed_prefix=fixed_prefix, allow_attack_np=turn is None,
+                               wildcard_positions=wildcard_positions,
                                require_cleanse_before_finish=self.config.require_cleanse_before_finish,
                                np_info=self.config.np_info,
                                charge_priority_servant_ids=(self.config.charge_priority_servant_ids
@@ -763,6 +778,8 @@ class _Submission:
 
 class HellishTrialRuntime(AutoBattleRuntime):
     """Observe phase on cached frames, confirm old-bar progress after settlement."""
+
+    _reads_cooldowns_after_observation = True
 
     def __init__(self, context, controller, decider: HellishTrialDecider, *args, **kwargs):
         if not isinstance(decider, HellishTrialDecider):
@@ -815,8 +832,8 @@ class HellishTrialRuntime(AutoBattleRuntime):
             raise TrialStrategyError("trial_phase_unknown", "无法可靠识别当前敌人职阶，不能确认血条进度，已停止。请保持主战斗或选卡界面，确认敌人职阶无遮挡后重试。")
         return hits[0]
 
-    def _observe(self, *, settle_main=False, enemy_slots=None):
-        state = super()._observe(settle_main=settle_main, enemy_slots=enemy_slots)
+    def _observe(self, *, settle_main=False, enemy_slots=None, verify_frontline=False):
+        state = super()._observe(settle_main=settle_main, enemy_slots=enemy_slots, verify_frontline=verify_frontline)
         self._check_cleanser_survival(state)
         if state.scene in (Scene.MAIN_BATTLE, Scene.COMMAND_SELECTION):
             phase = self._read_phase()

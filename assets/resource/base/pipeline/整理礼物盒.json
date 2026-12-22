@@ -14,6 +14,7 @@
             "keep4_num": 5,
             "keep5": false,
             "keep5_num": 5,
+            "lottery": false,
             "one_key3": true,
             "one_key4": true,
             "one_key5": true,
@@ -21,11 +22,13 @@
             "sell4": false,
             "sell5": false
         },
+        "on_error": [],
         "next": [
             "整理礼物盒完成"
         ]
     },
     "整理礼物盒": {
+        "on_error": [],
         "next": [
             "执行整理礼物盒"
         ]
@@ -39,6 +42,7 @@
         ]
     },
     "整理礼物盒-回主界面再导航": {
+        "on_error": [],
         "next": [
             "[JumpBack]整理礼物盒-执行回主界面",
             "整理礼物盒-点礼物盒图标"
@@ -59,10 +63,54 @@
     },
     "整理礼物盒-导航到灵基变还完成": {},
     "整理礼物盒-导航到礼物盒": {
+        "on_error": [],
         "next": [
             "整理礼物盒-已在礼物盒",
+            "整理礼物盒-离开从者强化",
             "整理礼物盒-回主界面再导航"
         ]
+    },
+    "整理礼物盒-离开从者强化": {
+        "recognition": {
+            "type": "And",
+            "param": {"all_of": ["强化从者-当前入口"]}
+        },
+        "on_error": [],
+        "next": [
+            "整理礼物盒-已退出从者强化",
+            "[JumpBack]整理礼物盒-点从者强化返回"
+        ],
+        "doc": "首次领取和狗粮耗尽后的补领共用此出口。Android 返回键会在强化页和从者选择列表之间往返，需先点游戏内返回。"
+    },
+    "整理礼物盒-点从者强化返回": {
+        "recognition": {
+            "type": "And",
+            "param": {
+                "all_of": ["强化从者-当前入口", "强化从者-消耗完毕后退"],
+                "box_index": 1
+            }
+        },
+        "action": {"type": "Click"},
+        "max_hit": 4,
+        "post_delay": 1000,
+        "on_error": []
+    },
+    "整理礼物盒-已退出从者强化": {
+        "recognition": {
+            "type": "And",
+            "param": {"all_of": ["强化从者-回到有菜单的界面"]}
+        },
+        "on_error": [],
+        "next": ["整理礼物盒-不在从者强化"]
+    },
+    "整理礼物盒-不在从者强化": {
+        "recognition": {
+            "type": "And",
+            "param": {"all_of": ["强化从者-当前入口"]}
+        },
+        "inverse": true,
+        "on_error": [],
+        "next": ["整理礼物盒-回主界面再导航"]
     },
     "整理礼物盒-导航完成": {},
     "整理礼物盒-已在灵基变还": {
@@ -166,6 +214,7 @@
     },
     "整理礼物盒-执行回主界面": {
         "max_hit": 1,
+        "on_error": [],
         "next": [
             "回主界面"
         ]
@@ -217,6 +266,12 @@
         ]
     },
     "整理礼物盒-点击排序": {
+        "on_error": [],
+        "doc": "列表有可领取对象时切换排序。每次点击后优先确认从旧到新，未切换则重试，每次筛选最多点击三次。",
+        "recognition": {
+            "type": "And",
+            "param": {"all_of": ["整理礼物盒-已在礼物盒", "整理礼物盒-全部领取可用"]}
+        },
         "action": {
             "type": "Click",
             "param": {
@@ -227,7 +282,11 @@
                     17
                 ]
             }
-        }
+        },
+        "post_delay": 500,
+        "timeout": 8000,
+        "max_hit": 3,
+        "next": ["整理礼物盒-礼物盒排序检测标准", "整理礼物盒-点击排序"]
     },
     "整理礼物盒-点商店到灵基变还": {
         "recognition": {
@@ -262,6 +321,10 @@
         ]
     },
     "整理礼物盒-点礼物盒图标": {
+        "recognition": {
+            "type": "And",
+            "param": {"all_of": ["主界面判断-main-ui", "无弹窗"]}
+        },
         "action": {
             "type": "Click",
             "param": {
@@ -274,9 +337,11 @@
             }
         },
         "post_delay": 1200,
+        "on_error": [],
         "next": [
             "整理礼物盒-已在礼物盒"
-        ]
+        ],
+        "doc": "这里的礼物盒坐标取自主界面。必须同帧命中主界面与无弹窗标记才点击。"
     },
     "整理礼物盒-点菜单到灵基变还": {
         "recognition": {
@@ -302,11 +367,38 @@
         ]
     },
     "整理礼物盒-点领取确认": {
+        "doc": "国服实测确认弹窗的左键是「取消」，其按钮边缘曾误命中领取模板。先核对弹窗标题，识别和点击均限定在右侧领取按钮。",
         "recognition": {
-            "type": "TemplateMatch",
+            "type": "And",
             "param": {
-                "template": "整理礼物盒/领取确认按钮.png",
-                "threshold": 0.65
+                "all_of": [
+                    {
+                        "sub_name": "base/整理礼物盒/整理礼物盒-点领取确认/OCR1",
+                        "recognition": {"type": "OCR", "param": {
+                            "roi": [470, 83, 345, 67],
+                            "expected": ["确认领取|確認領取|受け取り確認|受取確認|受け取りの確認"]
+                        }}
+                    },
+                    {
+                        "recognition": {"type": "Or", "param": {"any_of": [
+                            {
+                                "sub_name": "base/整理礼物盒/整理礼物盒-点领取确认/OCR2",
+                                "recognition": {"type": "OCR", "param": {
+                                    "roi": [700, 518, 271, 79],
+                                    "expected": ["^领取$|^領取$|^受け取る$|^受け取り$|^受取$"]
+                                }}
+                            },
+                            {
+                                "recognition": {"type": "TemplateMatch", "param": {
+                                    "roi": [700, 518, 271, 79],
+                                    "template": "整理礼物盒/领取确认按钮.png",
+                                    "threshold": 0.8
+                                }}
+                            }
+                        ]}}
+                    }
+                ],
+                "box_index": 1
             }
         },
         "action": {
@@ -322,21 +414,71 @@
         ]
     },
     "整理礼物盒-礼物盒排序检测": {
+        "on_error": [],
+        "timeout": 8000,
         "next": [
+            "整理礼物盒-筛选无结果",
             "整理礼物盒-礼物盒排序检测标准",
-            "[JumpBack]整理礼物盒-点击排序"
+            "整理礼物盒-点击排序"
         ]
     },
-    "整理礼物盒-礼物盒排序检测标准": {
+    "整理礼物盒-筛选无结果": {
+        "doc": "国服实图筛选为空时仍显示右上排序箭头，但中央出现「没有符合筛选设定条件的对象」，此时跳过排序和当前领取阶段。",
+        "recognition": {
+            "type": "And",
+            "param": {
+                "all_of": [
+                    "整理礼物盒-已在礼物盒",
+                    {"sub_name": "base/整理礼物盒/整理礼物盒-筛选无结果/OCR1", "recognition": {
+                        "type": "OCR",
+                        "param": {
+                            "roi": [216, 385, 590, 75],
+                            "expected": [
+                                "[没沒]有符合[筛篩][选選][设設]定[条條]件的[对對]象",
+                                "絞り込み.{0,18}(対象|条件).{0,18}(ありません|いません)"
+                            ]
+                        }
+                    }}
+                ]
+            }
+        },
+        "focus": {"Node.Recognition.Succeeded": "没有符合当前筛选条件的礼物，跳过本次领取"}
+    },
+    "整理礼物盒-下滑礼物列表": {
+        "doc": "按数量保留时逐页查找，保留相邻页重叠，避免上一屏底部只显示半个勾选框的礼物被跳过。国服 390 件实测下滑十次仍远未到底，须核对礼物列表自身的滚动条，右侧道具栏的滑块与此无关。",
+        "on_error": [],
+        "action": {
+            "type": "Swipe",
+            "param": {"begin": [600, 560, 1, 1], "end": [[600, 265, 1, 1]], "duration": 440}
+        },
+        "pre_delay": 0,
+        "post_delay": 900
+    },
+    "整理礼物盒-全部领取可用": {
         "recognition": {
             "type": "TemplateMatch",
             "param": {
-                "template": [
-                    "整理礼物盒/排序显示检测.png"
+                "roi": [1047, 193, 120, 53],
+                "template": "整理礼物盒/全部领取按钮可领取.png",
+                "method": 10001,
+                "threshold": 0.8
+            }
+        }
+    },
+    "整理礼物盒-礼物盒排序检测标准": {
+        "recognition": {
+            "type": "And",
+            "param": {
+                "all_of": [
+                    "整理礼物盒-已在礼物盒",
+                    "整理礼物盒-全部领取可用",
+                    {"recognition": {"type": "TemplateMatch", "param": {
+                        "roi": [1202, 75, 78, 82],
+                        "template": "整理礼物盒/排序显示检测.png",
+                        "threshold": 0.8
+                    }}}
                 ],
-                "threshold": [
-                    0.8
-                ]
+                "box_index": 2
             }
         }
     },
@@ -357,7 +499,7 @@
             }
         },
         "focus": {
-            "Node.Recognition.Succeeded": "<span style=\"color: #FF0000;\">礼物盒已满，结束一键领取</span>"
+            "Node.Recognition.Succeeded": "<span style=\"color: #FF0000;\">背包空间不足，已停止一键领取</span>"
         },
         "next": [
             "整理礼物盒-一键领取完成"

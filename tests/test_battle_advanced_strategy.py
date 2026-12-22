@@ -15,8 +15,9 @@ sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "agent"), str(ROOT / "agent/cust
 from formation_test_support import battle_action as action
 from battle.core.advanced_strategy import (advanced_strategy_to_param,
     default_advanced_strategy, normalize_advanced_strategy, validate_advanced_strategy)
-from battle.core.enums import CardColor, Scene
-from battle.core.models import BattleState, Confidence
+from battle.core.enums import CardColor, PrimitiveKind, Scene
+from battle.core.models import (BattleState, CardPick, CommandCard, Confidence, NpCard,
+                                ServantState, SkillState)
 from battle.core.plan_parser import _parse_battle_policy, _parse_strategy_profile
 import chaldea
 
@@ -41,6 +42,8 @@ class StrategyContractTests(unittest.TestCase):
         self.assertEqual(policy.card.native_strategy.brave_chain_weight, 8)
         self.assertEqual(policy.card.native_strategy.mighty_chain_weight, 12)
         self.assertEqual(policy.card.native_strategy.preferred_servant_ids, ())
+        self.assertEqual(config["preferredAttacker"], "")
+        self.assertEqual(config["fillPriority"], "servant")
         config["openingHand"]["requiredColors"].clear()
         self.assertEqual(default_advanced_strategy()["openingHand"]["requiredColors"], ["B", "Q"])
 
@@ -61,6 +64,27 @@ class StrategyContractTests(unittest.TestCase):
                 self.assertEqual((policy.card.native_strategy.brave_chain_weight,
                                   policy.card.native_strategy.mighty_chain_weight), expected)
         self.assertFalse(_parse_battle_policy(advanced_strategy_to_param({"preset": "legacy"})).card.native_strategy.enabled)
+
+    def test_fill_priority_uses_explicit_portable_choice_then_json_then_default(self):
+        for config, expected in (({}, "servant"), ({"fillPriority": "chain"}, "chain"),
+                                 ({"nativeStrategyOverrides": {"fill_priority": "chain"}}, "chain"),
+                                 ({"fillPriority": "chain", "nativeStrategyOverrides": {"fill_priority": "servant"}}, "chain"),
+                                 ({"fillPriority": "servant", "nativeStrategyOverrides": {"fill_priority": "chain"}}, "servant")):
+            with self.subTest(config=config):
+                original = copy.deepcopy(config)
+                native = advanced_strategy_to_param(config)["card_policy"]["native_strategy"]
+                self.assertEqual(native["fill_priority"], expected)
+                self.assertEqual(config, original)
+        for invalid in (None, False, 1, [], {}, "", "attacker", "chain "):
+            for config, path in (({"fillPriority": invalid}, "maaAdvancedStrategy.fillPriority"),
+                                 ({"nativeStrategyOverrides": {"fill_priority": invalid}},
+                                  "maaAdvancedStrategy.nativeStrategyOverrides.fill_priority")):
+                with self.subTest(config=config):
+                    issues = validate_advanced_strategy(config)
+                    self.assertEqual([issue["path"] for issue in issues], [path])
+                    self.assertIn("补牌优先级", issues[0]["message"])
+                    with self.assertRaises(ValueError):
+                        advanced_strategy_to_param(config)
 
     def test_invalid_types_bounds_and_incomplete_waiting_are_visible_errors(self):
         invalid = [None, [], {"preset": []}, {"maxTurns": True}, {"maxTurns": 101},
@@ -84,6 +108,42 @@ class StrategyContractTests(unittest.TestCase):
         self.assertTrue(opening.enabled)
         self.assertEqual((opening.servant_id, opening.required_colors, opening.max_wait_turns),
                          ("605300", (CardColor.ARTS, CardColor.ARTS), 1))
+
+    def test_attacker_choice_wins_over_json_without_changing_other_fields_or_source(self):
+        overrides = {"preferred_servant_ids": [605300, "504500"], "preferred_slots": [1, 2],
+                     "brave_chain_weight": 21, "np_colors_by_servant_id": {"605300": "A"},
+                     "futureNative": {"keep": [None, False]}}
+        for choice, ids, slots in (("", [605300, "504500"], [1, 2]),
+                                   (1, [], [1]), (2, [], [2]), (3, [], [3]),
+                                   ("504500", ["504500"], []),
+                                   ("999999999999", ["999999999999"], [])):
+            with self.subTest(choice=choice):
+                config = {"preferredAttacker": choice, "nativeStrategyOverrides": overrides}
+                before = copy.deepcopy(config)
+                self.assertEqual(validate_advanced_strategy(config), [])
+                native = advanced_strategy_to_param(config)["card_policy"]["native_strategy"]
+                self.assertEqual(native["preferred_servant_ids"], ids)
+                self.assertEqual(native["preferred_slots"], slots)
+                for key in ("brave_chain_weight", "np_colors_by_servant_id", "futureNative"):
+                    self.assertEqual(native[key], overrides[key])
+                self.assertEqual(config, before)
+        # Old documents have the same inheritance behavior without materializing a field.
+        old = {"nativeStrategyOverrides": overrides}
+        self.assertEqual(advanced_strategy_to_param(old)["card_policy"]["native_strategy"]["preferred_slots"], [1, 2])
+        self.assertNotIn("preferredAttacker", old)
+
+    def test_invalid_attacker_choices_report_the_exact_path_and_cannot_execute(self):
+        for choice in (None, True, False, 0, 4, -1, 1.0, [], {}, " ", "0", "0504500",
+                       "504500 ", "-1", "1.5", "１２３", "1000000000000"):
+            with self.subTest(choice=choice):
+                config = {"preferredAttacker": choice}
+                issues = validate_advanced_strategy(config)
+                self.assertEqual([item["path"] for item in issues], ["maaAdvancedStrategy.preferredAttacker"])
+                self.assertIn("主输出", issues[0]["message"])
+                if choice == "0":
+                    self.assertIn("尚未选择主输出从者", issues[0]["message"])
+                with self.assertRaises(ValueError):
+                    advanced_strategy_to_param(config)
 
 
 class StrategySourceTests(unittest.TestCase):
@@ -115,8 +175,25 @@ class StrategySourceTests(unittest.TestCase):
         self.assertEqual(policy.card.native_strategy.mighty_chain_weight, 51)
         self.assertEqual(policy.card.native_strategy.preferred_slots, (2,))
 
-    def test_manual_opening_text_fields_and_json_target_work(self):
-        for target in ({"native_battle_opening_hand_servant_id": "605300"},
+    def test_fill_priority_source_isolation_and_manual_precedence(self):
+        share = {"maaAdvancedStrategy": {"fillPriority": "chain", "future": {"keep": True}}}
+        before = copy.deepcopy(share)
+        manual = {"native_battle_fill_priority": "servant",
+                  "native_strategy_overrides": '{"fill_priority":"chain"}'}
+        self.assertEqual(self.resolve(context("manual", **manual), share=share)
+                         ["card_policy"]["native_strategy"]["fill_priority"], "servant")
+        self.assertEqual(self.resolve(context("manual", native_strategy_overrides='{"fill_priority":"chain"}'))
+                         ["card_policy"]["native_strategy"]["fill_priority"], "chain")
+        self.assertEqual(self.resolve(context("editor", native_battle_fill_priority="broken"), share=share)
+                         ["card_policy"]["native_strategy"]["fill_priority"], "chain")
+        self.assertEqual(self.resolve(context("default", native_battle_fill_priority="broken"), share=share)
+                         ["card_policy"]["native_strategy"]["fill_priority"], "servant")
+        self.assertEqual(share, before)
+        with self.assertRaisesRegex(ValueError, "补牌优先级"):
+            self.resolve(context("manual", native_battle_fill_priority="broken"))
+
+    def test_manual_opening_picture_selection_and_json_target_work(self):
+        for target in ({"native_battle_opening_hand_selected_servant": "605300"},
                        {"native_strategy_overrides": '{"opening_hand":{"servant_slot":2}}'}):
             result = self.resolve(context("manual", native_battle_opening_hand_enabled=True,
                 native_battle_opening_hand_required_colors="B,Q",
@@ -144,12 +221,26 @@ class StrategySourceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.resolve(context("manual", native_strategy_overrides=raw))
 
+    def test_editor_attacker_choice_is_isolated_from_hidden_manual_choice(self):
+        ctx = context("editor", native_battle_preferred_attacker=1)
+        share = {"maaAdvancedStrategy": {"preferredAttacker": "504500",
+                 "nativeStrategyOverrides": {"preferred_slots": [2]}}}
+        policy = _parse_battle_policy(self.resolve(ctx, share=share))
+        self.assertEqual(policy.card.native_strategy.preferred_servant_ids, ("504500",))
+        self.assertEqual(policy.card.native_strategy.preferred_slots, ())
+        manual = _parse_battle_policy(self.resolve(context("manual", native_battle_preferred_attacker=3), share=share))
+        self.assertEqual(manual.card.native_strategy.preferred_servant_ids, ())
+        self.assertEqual(manual.card.native_strategy.preferred_slots, (3,))
+
 
 class StrategyActionHandoffTests(unittest.TestCase):
-    def run_action(self, ctx, param, *, fallback=False):
-        with patch.object(action, "context_session", return_value=(11, "token" if fallback else None)), \
+    def run_action(self, ctx, param, *, fallback=False, restricted=False):
+        token = "token" if fallback or restricted else None
+        with patch.object(action, "context_session", return_value=(11, token)), \
              patch.object(action.sessions, "read", return_value=(None, 1)), \
              patch.object(action.sessions, "support_fallback", return_value=fallback), \
+             patch.object(action.sessions, "restricted", return_value=restricted), \
+             patch.object(action, "skip_bond_check_for_restricted_formation"), \
              patch.object(action, "AutoBattleRuntime") as runtime:
             runtime.return_value.run.return_value = NS(ok=True, reason="victory", turns=1)
             result = action.AutoBattleAction().run(ctx, NS(node_name="battle", custom_action_param=json.dumps(param)))
@@ -157,16 +248,26 @@ class StrategyActionHandoffTests(unittest.TestCase):
 
     def test_no_configuration_no_plan_and_no_formation_use_new_defaults(self):
         ctx = NS(get_node_data=lambda name: {}, tasker=NS(stopping=False, controller=object()))
-        result, runtime = self.run_action(ctx, {})
-        self.assertTrue(result.success)
-        self.assertEqual(runtime.call_args.args[3].max_turns, 40)
-        self.assertTrue(runtime.call_args.args[4].card.native_strategy.enabled)
-        self.assertTrue(runtime.call_args.args[4].skill.auto_servant_skills)
-        self.assertIsNone(runtime.call_args.args[2].plan)
-        self.assertEqual(runtime.call_args.kwargs["roster_servant_ids"], (None,) * 6)
+        for label, battle_context, param in (
+            ("direct invocation", ctx, {}),
+            ("editor without import", context("editor"), {}),
+            ("editor with blank import", context("editor"), {"chaldea_import_source": " "}),
+        ):
+            with self.subTest(label=label), patch.object(action, "fetch_share_data") as fetch:
+                result, runtime = self.run_action(battle_context, param)
+                fetch.assert_not_called()
+                self.assertTrue(result.success)
+                self.assertEqual(runtime.call_args.args[3].max_turns, 40)
+                policy = runtime.call_args.args[4]
+                self.assertTrue(policy.card.native_strategy.enabled)
+                self.assertTrue(policy.skill.auto_servant_skills)
+                self.assertFalse(policy.card.native_strategy.opening_hand.enabled)
+                self.assertIsNone(runtime.call_args.args[2].plan)
+                self.assertEqual(runtime.call_args.kwargs["roster_servant_ids"], (None,) * 6)
 
     def test_single_fetch_supplies_editor_config_and_keeps_explicit_plan(self):
-        share = {"maaAdvancedStrategy": {"maxTurns": 76, "autoServantSkills": False},
+        share = {"maaAdvancedStrategy": {"maxTurns": 76, "autoServantSkills": False,
+                                        "preferredAttacker": "505700"},
                  "actions": [{"type": "attack", "attacks": []}]}
         param = {"chaldea_import_source": "local.json", "plan": {"turns": [{"np_order": [2]}]}}
         with patch.object(action, "fetch_share_data", return_value=(share, "0", "local")) as fetch:
@@ -175,6 +276,7 @@ class StrategyActionHandoffTests(unittest.TestCase):
         fetch.assert_called_once_with("local.json")
         self.assertEqual(runtime.call_args.args[3].max_turns, 76)
         self.assertEqual(runtime.call_args.args[2].plan.turns[0].np_order, (2,))
+        self.assertEqual(runtime.call_args.args[4].card.native_strategy.preferred_servant_ids, ("505600",))
 
     def test_old_actions_share_uses_defaults_and_keeps_empty_fixed_turn(self):
         share = {"actions": [{"type": "attack", "attacks": []}]}
@@ -207,7 +309,7 @@ class StrategyActionHandoffTests(unittest.TestCase):
 
     def test_manual_fallback_keeps_nonidentity_strategy_but_clears_old_identity(self):
         ctx = context("manual", native_battle_max_turns=63,
-            native_battle_opening_hand_enabled=True, native_battle_opening_hand_servant_id="605300",
+            native_battle_opening_hand_enabled=True, native_battle_opening_hand_selected_servant="605300",
             native_strategy_overrides=json.dumps({"preferred_servant_ids": ["605300"],
                 "preferred_slots": [2], "mighty_chain_weight": 55,
                 "np_colors_by_servant_id": {"605300": "A"}, "np_colors_by_slot": {"2": "A"}}))
@@ -219,6 +321,53 @@ class StrategyActionHandoffTests(unittest.TestCase):
         self.assertEqual((native.preferred_servant_ids, native.preferred_slots,
                           native.np_colors_by_servant_id, native.np_colors_by_slot), ((), (), (), ()))
         self.assertFalse(native.opening_hand.enabled)
+
+    def test_restricted_round_drops_the_original_plan_and_editor_source(self):
+        with patch.object(action, "fetch_share_data") as fetch:
+            result, runtime = self.run_action(context("editor"), {
+                "chaldea_import_source": "stale.json", "plan": {"turns": [{"np_order": [2]}]},
+            }, restricted=True)
+        self.assertTrue(result.success)
+        self.assertIsNone(runtime.call_args.args[2].plan)
+        fetch.assert_not_called()
+
+    def test_restricted_manual_attacker_follows_observed_frontline_for_cards_and_skills(self):
+        preferred = "505600"
+        confidence = Confidence(1)
+        skills = (SkillState(True, confidence),) * 3
+        other_attacker = ServantState(1, skills, confidence, "100100", has_attack_np=True)
+        other_faces = tuple(CommandCard(slot, CardColor.BUSTER, 1, confidence,
+                                        owner_servant_id="100100") for slot in (1, 2, 3))
+        np_cards = (NpCard(1, confidence),)
+        for marked_by_session in (True, False):
+            with self.subTest(marked_by_session=marked_by_session):
+                ctx = context("manual", native_battle_fill_priority="servant",
+                              native_battle_preferred_attacker="505700")
+                if not marked_by_session:
+                    ctx.get_node_data("battle")["attach"]["native_battle_formation_restricted"] = True
+                result, runtime = self.run_action(ctx, {"plan": {"turns": [{"np_order": [2]}]}},
+                                                  restricted=marked_by_session)
+                self.assertTrue(result.success)
+                decider = runtime.call_args.args[2]
+                self.assertIsNone(decider.plan)
+
+                for slot, observed_id in ((2, preferred), (3, preferred), (2, None), (2, "504500")):
+                    with self.subTest(slot=slot, observed_id=observed_id):
+                        frontline = (other_attacker, ServantState(slot, skills, confidence, observed_id))
+                        main = BattleState(Scene.MAIN_BATTLE, confidence, (), (), (), frontline)
+                        action = decider.decide(main)
+                        present = observed_id == preferred
+                        self.assertEqual({skill.target_ally for skill in action.servant_skills},
+                                         {slot if present else 1})
+
+                        # A preferred ID in card evidence alone must not override the current lineup.
+                        preferred_faces = tuple(CommandCard(index, CardColor.QUICK, slot, confidence,
+                                                            owner_servant_id=preferred) for index in (4, 5))
+                        command = BattleState(Scene.COMMAND_SELECTION, confidence,
+                                              other_faces + preferred_faces, np_cards, (), frontline)
+                        picks = decider.decide(command).picks
+                        self.assertEqual(picks[0], CardPick(PrimitiveKind.SELECT_NP, 1))
+                        self.assertEqual({pick.slot for pick in picks[1:]} & {4, 5}, {4, 5} if present else set())
 
     def test_invalid_configuration_never_starts_runtime(self):
         result, runtime = self.run_action(context("editor"), {"chaldea_share": {"maaAdvancedStrategy": None}})

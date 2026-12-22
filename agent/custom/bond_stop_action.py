@@ -22,13 +22,17 @@ from maa.event_sink import NotificationType
 from maa.tasker import TaskerEventSink
 
 import mfaalog
+from battle.data.chaldea_roster import rotation_enabled
 from battle.perception.bond_result import (read_bond_page, read_bond_max, read_any_bond_max, read_bond_upgrade,
+                                         read_bond_nine, short_result_columns,
                                          result_formation_order, result_slot_for_formation)
-from battle.runtime.bond_stop_state import BondStop, bond_stops
+from battle.runtime.bond_stop_state import BOND_PAGE_MISS_LIMIT, BondStop, bond_stops
 
 
 CONFIG_NODE = "原生自动战斗-羁绊停止配置"
 GUARD_NODE = "结算-羁绊满停止"
+SKIP_NOTICE_NODE = "结算-跳过羁绊检查提示"
+ALL_SLOTS = (1, 2, 3, 4, 5, 6)
 
 
 class BondStopReached(RuntimeError):
@@ -45,15 +49,10 @@ def _digest(image) -> str:
     return hashlib.sha256(image.tobytes()).hexdigest()
 
 
-def _settings(context) -> tuple[str, int | tuple[int, ...]]:
-    getter = getattr(context, "get_node_data", None)
-    if getter is None:
-        # 旧外部调用可只提供战斗参数；未提供此独立配置的调用默认关闭。
-        return "off", 1
-    attach = (getter(CONFIG_NODE) or {}).get("attach") or {}
+def _max_settings(attach) -> tuple[str, int | tuple[int, ...]]:
     mode = attach.get("native_bond_stop_mode", "off")
     slot = attach.get("native_bond_stop_slot", 1)
-    if mode not in {"off", "all", "slot", "slots"}:
+    if not isinstance(mode, str) or mode not in {"off", "all", "slot", "slots"}:
         raise ValueError("无法读取羁绊停止设置。请重新选择“羁绊满时停止”开关后重试。")
     if mode == "slots":
         flags = tuple(attach.get(f"native_bond_stop_slot_{i}", False) for i in range(1, 7))
@@ -68,28 +67,149 @@ def _settings(context) -> tuple[str, int | tuple[int, ...]]:
     return mode, slot
 
 
+def _active_rotation(root):
+    # 单场、末场和限制编队均不重进，也不能屏蔽任务原有停止条件。
+    if root and bond_stops.can_defer(root) and not bond_stops.restricted(root):
+        return bond_stops.rotation(root)
+    return None
+
+
+def _formation_order(root):
+    try:
+        return result_formation_order(bond_stops.formation(root))
+    except ValueError:
+        # 从战斗中途启动等情况没有原始栏位证据。不能猜助战位置。
+        return ()
+
+
+def _action_slots(root, rotation):
+    rules = rotation.plan.get("maaBondRotation")
+    maximum, nine = bond_stops.flame_targets(root), set()
+    if rotation_enabled(rules):
+        selected = rules.get("slots", ALL_SLOTS)
+        if rules["replaceMax"]:
+            maximum.update(selected)
+        if rules["replaceNine"]:
+            nine.update(selected)
+    return maximum, nine
+
+
+def _settings(context) -> tuple[str, int | tuple[int, ...], bool]:
+    getter = getattr(context, "get_node_data", None)
+    attach = ((getter(CONFIG_NODE) or {}).get("attach") or {}) if getter else {}
+    mode, target = _max_settings(attach)
+    nine = attach.get("native_bond_nine_enabled", False)
+    if type(nine) is not bool:
+        raise ValueError("无法读取“任意羁绊9时停止”开关，请重新选择开启或关闭后重试。")
+    root = _root(context) if hasattr(context, "get_task_job") else None
+    if mode in {"slot", "slots"} and bond_stops.restricted(root):
+        mode = "off"
+    rotation = _active_rotation(root)
+    if rotation is None:
+        return mode, target, nine
+
+    rotation.stop_slots = {"all": ALL_SLOTS, "slot": (target,), "slots": target}.get(mode, ())
+    rotation.stop_nine = nine
+    maximum, replace_nine = _action_slots(root, rotation)
+    order = _formation_order(root)
+    nine = nine or bool(replace_nine.intersection(order or ALL_SLOTS))
+    selected = tuple(sorted(maximum.union(rotation.stop_slots)))
+    if not selected or (order and not set(order).intersection(selected)):
+        return "off", 0, nine
+    if order:
+        return "slots" if len(order) == 5 else "short", selected, nine
+    return "all", 0, nine
+
+
+def skip_bond_check_for_restricted_formation(context) -> None:
+    root = _root(context)
+    if bond_stops.rotation(root) is not None:
+        bond_stops.restrict_slots(root)
+    try:
+        mode, _, nine = _settings(context)
+    except ValueError:
+        return  # 配置错误由原结算流程提示。
+    if mode not in {"slot", "slots"}:
+        return
+    if nine:
+        bond_stops.restrict_slots(root)
+        mfaalog.info("本场有编队限制，跳过指定号位的满羁绊检查，仍检查任意从者是否升到9级。")
+    elif not bond_stops.check_skipped(root):
+        bond_stops.skip_check(root)
+        mfaalog.info("本场有编队限制，跳过指定号位的满羁绊检查，战后照常结算。")
+
+
 def _latch_error(context, token, image, exc, *, latest_image=None) -> BondStop | None:
     return bond_stops.latch(_root(context), token, reason="bond_check_unconfirmed",
                             message=f"羁绊检查无法确认，已保留结算现场并停止：{exc}",
                             image=image, latest_image=latest_image)
 
 
-def _read_maxima(context, image, mode):
-    return (bool(read_any_bond_max(context, image)) if mode == "all"
-            else read_bond_max(context, image, columns=5))
-
-
-def _positive(context, token, image, mode, maxima, order, target_column):
-    columns = (target_column,) if type(target_column) is int else target_column
-    selected = tuple(c for c in maxima if c in columns) if mode in {"slot", "slots"} else ()
-    if not ((mode == "all" and maxima) or selected):
+def _read_maxima(context, image, mode, target_column, order):
+    """未命中返回 None，整栏命中但号位未确认返回两个空元组。"""
+    if mode == "off":
         return None
-    positions = tuple(order[column - 1] for column in selected)
-    labels = "、".join(f"{slot}号位" for slot in positions) + "从者" if positions else "结算羁绊栏从者"
+    if mode == "all":
+        return ((), ()) if read_any_bond_max(context, image) else None
+    if mode == "short":
+        if not read_any_bond_max(context, image):
+            return None
+        # 不足五人时先验证实卡与空卡的占位，不能只按人数假定靠左排列。
+        order = _formation_order(_root(context))
+        layout = short_result_columns(context, image, len(order))
+        if layout is None:
+            return (), ()
+        slots = dict(zip(layout, order))
+        maxima = read_bond_max(context, image, columns=5, selected=layout)
+        if not maxima:
+            return (), ()
+        selected = tuple(col for col in maxima if slots[col] in target_column)
+        return (selected, tuple(slots[col] for col in selected)) if selected else None
+    columns = (target_column,) if type(target_column) is int else target_column
+    if _active_rotation(_root(context)) is not None:
+        # 全选时普通阴性画面只做一次整栏匹配，阳性再区分每个自有号位。
+        if len(columns) == 5 and not read_any_bond_max(context, image):
+            return None
+        selected = read_bond_max(context, image, columns=5, selected=columns)
+        if len(columns) == 5 and not selected:
+            return (), ()
+    else:
+        selected = tuple(c for c in read_bond_max(context, image, columns=5) if c in columns)
+    return (selected, tuple(order[c - 1] for c in selected)) if selected else None
+
+
+def _stop(context, token, image, reason, label, *, positions=(), columns=()):
     root = _root(context)
-    return bond_stops.latch(root, token, reason="bond_max",
-        message=f"第{bond_stops.battle_number(root)}场结算：{labels}羁绊MAX，已停止战斗",
-        image=image, formation_slots=positions, result_columns=selected)
+    message = f"第{bond_stops.battle_number(root)}场结算：{label}，已停止战斗"
+    if _active_rotation(root) is not None:
+        message += "。本场有从者命中停止条件，整队不使用梦火、不换人"
+    return bond_stops.latch(root, token, reason=reason, message=message, image=image,
+                            formation_slots=positions, result_columns=columns)
+
+
+def _inspect_max(context, token, image, mode, target_column, order):
+    maxima = _read_maxima(context, image, mode, target_column, order)
+    root = _root(context)
+    if not maxima or context.tasker.stopping or not bond_stops.valid(root, token):
+        return None
+    selected, positions = maxima
+    rotation = _active_rotation(root)
+    if rotation is not None:
+        maximum, _ = _action_slots(root, rotation)
+        # 有能确定的纯停止号位时优先保留结算现场。其余位置即使可处理，也不消耗道具。
+        stop_only = set(rotation.stop_slots).difference(maximum)
+        # 整栏 MAX 没有定位号位时，只有全部自有位置都只能停止才可直接下结论。
+        must_stop = (bool(stop_only.intersection(positions)) if positions
+                     else stop_only.issuperset(_formation_order(root) or ALL_SLOTS))
+        if not must_stop:
+            previous = rotation.max_slots
+            if bond_stops.request_rotation(root, token, "bond_max", slots=positions) and previous != rotation.max_slots:
+                mfaalog.progress(f"第{bond_stops.battle_number(root)}场发现羁绊已满，结算后将重新进入本关核对编队。")
+            return None
+        selected = tuple(c for c, slot in zip(selected, positions) if slot in stop_only)
+        positions = tuple(slot for slot in positions if slot in stop_only)
+    labels = "、".join(f"{slot}号位" for slot in positions) + "从者" if positions else "结算羁绊栏从者"
+    return _stop(context, token, image, "bond_max", f"{labels}羁绊MAX", positions=positions, columns=selected)
 
 
 def _slot_mapping(context, target):
@@ -105,11 +225,42 @@ def _slot_mapping(context, target):
     return order, result_slot_for_formation(formation, target)
 
 
-def _inspect_upgrade(context, token, image, mode, target, *, evidence_image=None):
-    """明确升级可下场复核或末场正常结算；不能把升级或识别失败当作未满。"""
+def _inspect_upgrade(context, token, image, rules, *, evidence_image=None, followup=False):
+    """确认升级说明后，同帧只读一次新等级。9级不依赖编队或剩余场次。"""
+    root = _root(context)
+    mode, target, nine = rules
+    rotation = _active_rotation(root)
+    if rotation is not None and rotation.pending:
+        # 已经见到 MAX 时仍可能有同帧或迟到的升 9 展示，不能再次登记遮挡。
+        followup = True
+        if not nine:
+            return False, None
     if not read_bond_upgrade(context, image):
         return False, None
-    root = _root(context)
+    if nine:
+        if rotation is not None and rotation.nine_seen:
+            # 升级提示没有号位信息，编队页将核对所有相关位置。同场无需重复 OCR。
+            bond_stops.set_panel_checked(root, token, True)
+            return True, None
+        hit = read_bond_nine(context, image)
+        if context.tasker.stopping or not bond_stops.valid(root, token):
+            return True, None
+        bond_stops.set_panel_checked(root, token, True)
+        if hit:
+            if rotation is not None:
+                _, replace_nine = _action_slots(root, rotation)
+                if replace_nine.intersection(_formation_order(root) or ALL_SLOTS):
+                    if bond_stops.request_rotation(root, token, "bond_nine"):
+                        mfaalog.progress(f"第{bond_stops.battle_number(root)}场有从者羁绊升至9级，结算后将重新进入本关并核对编队。")
+                    return True, None
+            return True, _stop(context, token, image, "bond_nine", "有从者羁绊升至9级")
+    if followup:
+        return True, None
+    if mode == "off":
+        # 只查9级时，未命中直接放行，无需等待下一场复核MAX。
+        bond_stops.start_observation(root, token, time.monotonic())
+        bond_stops.complete_observation(root, token)
+        return True, None
     evidence = image if evidence_image is None else evidence_image
     if mode in {"slot", "slots"}:
         _slot_mapping(context, target)
@@ -165,16 +316,28 @@ def inspect_bond_stop(context, image, *, controller=None) -> BondStop | None:
         return existing
     if context.tasker.stopping:
         return None
-    if bond_stops.upgrade_continuation(root) is not None or bond_stops.observation_complete(root):
+    if bond_stops.check_skipped(root):
         return None
     token = bond_stops.ensure(root)
     evidence_image, current_image = image, None
     try:
-        mode, target = _settings(context)
-        if mode == "off":
+        rules = _settings(context)
+        mode, target, nine = rules
+        if mode == "off" and not nine:
             return None
+        if bond_stops.upgrade_continuation(root) is not None or bond_stops.observation_complete(root):
+            # 同场可先出现升级再露出 MAX，也可先见 MAX 再出现升级。仅复用回调帧，不重开观察窗口。
+            if mode != "off" and _active_rotation(root) is not None and read_bond_page(context, image):
+                order, columns = _slot_mapping(context, target) if mode == "slots" else ((), target)
+                stopped = _inspect_max(context, token, image, mode, columns, order)
+                if stopped:
+                    return stopped
+            # 同场可能还有迟到或第二位从者的升级展示，不重开观察窗口或重复读已检查的弹窗。
+            if not nine or bond_stops.panel_checked(root):
+                return None
+            return _inspect_upgrade(context, token, image, rules, followup=True)[1]
         if not read_bond_page(context, image):
-            _, stopped = _inspect_upgrade(context, token, image, mode, target)
+            _, stopped = _inspect_upgrade(context, token, image, rules)
             return stopped
         started_at = bond_stops.start_observation(root, token, time.monotonic())
         if started_at is None:
@@ -182,14 +345,13 @@ def inspect_bond_stop(context, image, *, controller=None) -> BondStop | None:
         # 羁绊页可能自动被升级展示覆盖，先保留这一帧，不能等动画后再找证据。
         evidence_image = image.copy()
         original_digest = _digest(image)
-        order, target_column = _slot_mapping(context, target) if mode in {"slot", "slots"} else ((), None)
-        maxima = _read_maxima(context, evidence_image, mode)
-        stopped = _positive(context, token, evidence_image, mode, maxima, order, target_column)
-        if stopped:
+        order, target_column = _slot_mapping(context, target) if mode in {"slot", "slots"} else ((), target)
+        stopped = _inspect_max(context, token, evidence_image, mode, target_column, order)
+        if stopped or bond_stops.check_skipped(root):
             return stopped
-        recognized, stopped = _inspect_upgrade(context, token, image, mode, target,
+        recognized, stopped = _inspect_upgrade(context, token, image, rules,
                                                evidence_image=evidence_image)
-        if recognized:
+        if recognized or bond_stops.observation_complete(root):
             return stopped
         guard = (context.get_node_data(GUARD_NODE) or {}).get("attach") or {}
         wait_node, attempts, timeout = _poll_config(guard, "observation")
@@ -202,7 +364,7 @@ def inspect_bond_stop(context, image, *, controller=None) -> BondStop | None:
         for _ in range(attempts):
             if context.tasker.stopping or not bond_stops.valid(root, token):
                 return None
-            if bond_stops.observation_complete(root):
+            if bond_stops.check_skipped(root) or bond_stops.observation_complete(root):
                 return None
             if time.monotonic() < deadline and not _poll_wait(context, token, wait_node):
                 return None
@@ -216,16 +378,17 @@ def inspect_bond_stop(context, image, *, controller=None) -> BondStop | None:
             current_image = captured
             page_visible = read_bond_page(context, current_image)
             if page_visible:
-                maxima = _read_maxima(context, current_image, mode)
-                stopped = _positive(context, token, current_image, mode, maxima, order, target_column)
-                if stopped:
+                stopped = _inspect_max(context, token, current_image, mode, target_column, order)
+                if stopped or bond_stops.check_skipped(root):
                     return stopped
-            recognized, stopped = _inspect_upgrade(context, token, current_image, mode, target,
+            recognized, stopped = _inspect_upgrade(context, token, current_image, rules,
                                                    evidence_image=evidence_image)
-            if recognized:
+            if recognized or bond_stops.observation_complete(root):
                 return stopped
             if not page_visible:
-                _reject_missed_bond_page(context, current_image)
+                late_page = _later_settlement_page(context, current_image)
+                if late_page:
+                    return _handle_incomplete_check(context, token, current_image, late_page)
             if context.tasker.stopping or not bond_stops.valid(root, token):
                 return None
             if captured_at >= deadline:
@@ -284,14 +447,45 @@ def check_settlement_bond_stop(context, image, *, controller=None) -> None:
         raise BondStopReached(result)
 
 
-def _reject_missed_bond_page(context, image) -> None:
+def _later_settlement_page(context, image) -> str | None:
     # 正常顺序是羁绊 → 经验 → 战利品。到达后两页不能再靠点击补查羁绊。
-    for name, label in (("战斗_经验结算页", "经验结算页"), ("战斗_战利品弹窗", "战利品页")):
+    for name, label in (("战斗_战利品弹窗", "战利品页"), ("战斗_经验结算页", "经验结算页")):
         recognized = context.run_recognition(name, image)
         if context.tasker.stopping:
-            return
+            return None
         if recognized and recognized.hit:
-            raise ValueError(f"已进入{label}，之前的羁绊页未完成检查，无法确认是否满羁绊，本场无法补查。请保留当前截图和日志反馈；已停止，不会继续点击或开始下一场。")
+            return label
+    return None
+
+
+def _handle_incomplete_check(context, token, image, late_page) -> BondStop | None:
+    if context.tasker.stopping:
+        return None
+    root = _root(context)
+    stop_message = (
+        f"连续{BOND_PAGE_MISS_LIMIT}场战斗未识别到羁绊结算界面，无法确认是否达到所选羁绊等级。"
+        "已停止任务并保留当前结算画面。请使用客户端的“导出日志”反馈，并附上当前截图。"
+    )
+    recorded = bond_stops.record_incomplete_check(root, token, stop_message=stop_message, image=image)
+    if recorded is None:
+        return bond_stops.get(root) if bond_stops.valid(root, token) else None
+    misses, stopped = recorded
+    cause = f"已进入{late_page}" if late_page else "等待超时，未识别到羁绊结算页"
+    mfaalog.diagnostic(f"[羁绊结算] 第{bond_stops.battle_number(root)}场未完成检查，连续漏页{misses}场。原因：{cause}")
+    if stopped:
+        return stopped
+    goal = "达到所选羁绊等级" if _settings(context)[2] else "满羁绊"
+    message = f"第{bond_stops.battle_number(root)}场未能确认是否{goal}，已跳过本场羁绊检查，继续结算。"
+    try:
+        detail = context.run_task(SKIP_NOTICE_NODE, pipeline_override={
+            SKIP_NOTICE_NODE: {"focus": {"Node.Action.Starting": html.escape(message)}}})
+        if not context.tasker.stopping and (detail is None or not detail.status.succeeded):
+            mfaalog.warning(message)
+    except Exception as exc:
+        mfaalog.diagnostic(f"[羁绊结算] 客户端提示发送失败：{exc}")
+        if not context.tasker.stopping:
+            mfaalog.warning(message)
+    return None
 
 
 def inspect_victory_settlement(context, battle_result, controller) -> BondStop | None:
@@ -300,14 +494,17 @@ def inspect_victory_settlement(context, battle_result, controller) -> BondStop |
         return None
     settings_error = None
     try:
-        mode, _ = _settings(context)
+        mode, _, nine = _settings(context)
+        if mode == "off" and not nine:
+            return None
     except Exception as exc:
-        mode, settings_error = None, exc
-    if mode == "off":
-        return None
+        settings_error = exc
     root = _root(context)
     token = bond_stops.ensure(root)
-    if bond_stops.upgrade_continuation(root) is not None or bond_stops.observation_complete(root):
+    if existing := bond_stops.get(root):
+        return existing
+    if (bond_stops.check_skipped(root) or bond_stops.upgrade_continuation(root) is not None
+            or bond_stops.observation_complete(root)):
         return None
     evidence_image, image = None, None
     try:
@@ -322,14 +519,14 @@ def inspect_victory_settlement(context, battle_result, controller) -> BondStop |
         else:
             guard = (context.get_node_data(GUARD_NODE) or {}).get("attach") or {}
             wait_node, attempts, timeout = _poll_config(guard, "page_wait")
-            _reject_missed_bond_page(context, image)
-            if context.tasker.stopping:
-                return None
             deadline = time.monotonic() + timeout / 1000
             result = None
-            found_page = False
-            for _ in range(attempts):
-                if time.monotonic() >= deadline:
+            for attempt in range(attempts + 1):
+                if context.tasker.stopping or not bond_stops.valid(root, token):
+                    return None
+                late_page = _later_settlement_page(context, image)
+                if late_page or attempt == attempts or time.monotonic() >= deadline:
+                    result = _handle_incomplete_check(context, token, image, late_page)
                     break
                 if not _poll_wait(context, token, wait_node):
                     return None
@@ -337,12 +534,8 @@ def inspect_victory_settlement(context, battle_result, controller) -> BondStop |
                 if image is None:
                     raise ValueError("等待羁绊结算页时截图失败")
                 if read_bond_page(context, image) or read_bond_upgrade(context, image):
-                    found_page = True
                     result = inspect_bond_stop(context, image, controller=controller)
                     break
-                _reject_missed_bond_page(context, image)
-            if not found_page:
-                raise ValueError("已识别战斗结束，但未在配置时限内捕获羁绊结算页或羁绊升级展示。无法确认是否满羁绊，已停止；请保留当前截图反馈。")
     except Exception as exc:
         result = _latch_error(context, token, evidence_image, exc, latest_image=image)
     if result:
@@ -359,19 +552,33 @@ class NativeBondMax(CustomRecognition):
         return None
 
 
+@AgentServer.custom_recognition("native_bond_rotation_pending")
+class NativeBondRotationPending(CustomRecognition):
+    def analyze(self, context, argv):
+        rotation = bond_stops.rotation(_root(context))
+        if rotation is not None and rotation.pending and not context.tasker.stopping:
+            return CustomRecognition.AnalyzeResult(box=(0, 0, 1, 1), detail=rotation.pending)
+        return None
+
+
 @AgentServer.custom_recognition("native_bond_upgrade_continue")
 class NativeBondUpgradeContinue(CustomRecognition):
     def analyze(self, context, argv):
         if context.tasker.stopping:
             return None
-        mode, _ = _settings(context)
         root = _root(context)
         if bond_stops.get(root) is not None:
             return None
-        if (mode == "off" or bond_stops.upgrade_continuation(root) is not None
-                or bond_stops.observation_complete(root)):
-            return CustomRecognition.AnalyzeResult(box=(0, 0, 1, 1), detail={"bond_upgrade_continue": True})
-        return None
+        if not bond_stops.check_skipped(root):
+            mode, _, nine = _settings(context)
+            if (mode != "off" or nine) and not (
+                    bond_stops.upgrade_continuation(root) or bond_stops.observation_complete(root)):
+                return None
+            if nine:
+                if not bond_stops.panel_checked(root):
+                    return None
+                bond_stops.set_panel_checked(root, bond_stops.ensure(root), False)
+        return CustomRecognition.AnalyzeResult(box=(0, 0, 1, 1), detail={"bond_upgrade_continue": True})
 
 
 @AgentServer.custom_action("save_native_bond_stop")

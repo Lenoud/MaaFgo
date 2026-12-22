@@ -58,9 +58,9 @@ class ChaldeaSupportCriteriaTests(unittest.TestCase):
         result = build_support_criteria(data, self.servant_map)
         self.assertEqual(result["ce_bond"], "any")
 
-    def test_absent_limit_break_keeps_any_state_while_explicit_false_requires_non_mlb(self):
+    def test_only_explicit_true_requires_mlb(self):
         for source_key, break_key in (("equip1", "limitBreak"), ("ceId", "ceLimitBreak")):
-            for value, expected in ((None, "任意"), (True, "满破"), (False, "非满破")):
+            for value, expected in ((None, "任意"), (True, "满破"), (False, "任意")):
                 with self.subTest(source_key=source_key, value=value):
                     data = self._sample("雨暗阿_21086_94061640.json")
                     support = data["team"]["onFieldSvts"][0]
@@ -102,6 +102,20 @@ class ChaldeaSupportCriteriaTests(unittest.TestCase):
         data["team"]["onFieldSvts"][0]["supportType"] = "friend"
         data["team"]["onFieldSvts"][1]["supportType"] = "friend"
         with self.assertRaisesRegex(ValueError, "标记了 2 位助战.*只保留一位"):
+            build_support_criteria(data, self.servant_map)
+
+    def test_empty_support_markers_do_not_count_in_either_row(self):
+        data = self._sample("雨暗阿_21086_94061640.json")
+        expected = build_support_criteria(data, self.servant_map)
+        data["team"]["onFieldSvts"][2] = {"supportType": "friend", "skillLvs": [10] * 3}
+        data["team"]["backupSvts"] = [
+            {"supportType": "fixed", "svtId": 0},
+            {"supportType": "npc", "svtId": None},
+            {"supportType": "friend"},
+        ]
+        self.assertEqual(build_support_criteria(data, self.servant_map), expected)
+        data["team"]["onFieldSvts"][0]["supportType"] = "none"
+        with self.assertRaisesRegex(ValueError, "没有标记助战"):
             build_support_criteria(data, self.servant_map)
 
     def test_missing_optional_fields_do_not_add_conditions(self):

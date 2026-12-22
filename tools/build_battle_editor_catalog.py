@@ -7,6 +7,7 @@ The compact output and image source hashes are shipped with the Agent.
 
     python tools/build_battle_editor_catalog.py --refresh
     python tools/build_battle_editor_catalog.py --cache-dir PATH
+    python tools/build_battle_editor_catalog.py --knowledge-only --cache-dir PATH
 
 Atlas data: https://api.atlasacademy.io/docs . Images are FGO game assets,
 consistent with the existing recognition resource collection in this project.
@@ -22,7 +23,6 @@ import http.client
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,11 +31,37 @@ import urllib.parse
 import urllib.request
 import zlib
 
-ROOT = Path(__file__).resolve().parents[1]
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+if str(ROOT / "agent") not in sys.path:
+    sys.path.insert(0, str(ROOT / "agent"))
+from atlas_curl import curl_executable
+from build_ai_team_planner_data import write_planner_data
+from battle_editor.ai_team.knowledge.compiler import (
+    compact_skill, compile_knowledge, compile_mystic_skills, compile_np_metadata as compact_np, skill_target,
+)
+from battle.core.special_skills import SPECIAL_SKILL_GROUPS
+from battle.data.support_forms import OLGA_FORMS, OLGA_ID
+
 API = "https://api.atlasacademy.io"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 ORDER_CHANGE_IDS = {20, 210, 440}
 DIRECT_CONNECTION = False
+FORMULA_EXPORTS = (
+    "JP/NiceClassRelation", "JP/NiceClassAttackRate", "JP/NiceAttributeRelation",
+    "JP/NiceCard", "JP/NiceConstant",
+)
+# The manual audit trio, tracked Chaldea teams/trial fixtures, and familiar
+# class and effect examples supplement the native menu registry.
+KNOWLEDGE_BATCH = frozenset({
+    2300900, 604200, 500800,
+    205500, 300500, 304800, 305300, 401300, 402700, 403700, 404300,
+    4000100, 503300, 504500, 505300, 605300, 1000200, 1002200, 2500900,
+    103800, 104900, 500100, 504200, 505200, 700100, 704300, 800100,
+    900500, 1001100, 2501000, 2800100,
+}) | {int(sid) for group in SPECIAL_SKILL_GROUPS for sid in group.servant_ids}
 
 
 def complete_png(raw: bytes) -> bool:
@@ -101,20 +127,24 @@ def curl_image(url: str, cache: Path, direct: bool) -> bytes:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or parsed.hostname != "static.atlasacademy.io":
         raise ValueError("Untrusted image source")
-    executable = shutil.which("curl.exe") or shutil.which("curl")
+    executable = curl_executable()
     if not executable:
-        raise FileNotFoundError("curl is unavailable; omit --curl to use Python")
+        raise FileNotFoundError("找不到可用的 curl，无法使用 --curl 下载。请省略 --curl，改用内置下载方式。")
     with tempfile.NamedTemporaryFile(prefix="editor-image-", suffix=".png", dir=cache, delete=False) as handle:
         target = Path(handle.name)
     try:
-        command = [executable, "--ipv4", "--fail", "--silent", "--show-error", "--proto", "=https",
-                   "--retry", "2", "--retry-delay", "1", "--connect-timeout", "15", "--max-time", "45",
-                   "--output", str(target)]
+        options = [
+            "--disable", "--globoff", "--ipv4", "--fail", "--silent", "--show-error",
+            "--proto", "=https", "--retry", "2", "--retry-delay", "1",
+            "--connect-timeout", "15", "--max-time", "45", "--output", str(target),
+        ]
         if direct:
-            command += ["--noproxy", "*"]
-        command.append(url)
-        result = subprocess.run(command, capture_output=True, timeout=160,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            options += ["--noproxy", "*"]
+        result = subprocess.run(
+            ["curl", *options, "--url", url],
+            executable=executable, shell=False, capture_output=True, timeout=160,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
         if result.returncode:
             raise OSError(result.stderr.decode("utf-8", errors="replace")[:300])
         return target.read_bytes()
@@ -129,57 +159,6 @@ def dump(path: Path, value, *, pretty: bool = False):
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(path)
-
-
-def skill_target(skill: dict) -> tuple[str, list[str]]:
-    """Classify only explicit selectable targets; uncertain functions stay unknown.
-
-    ptRandom / ptOneHpLowest* are automatic selection, unlike ptOne/ptOneOther.
-    Skill-choice branches can hide targets in referenced skills, hence unknown.
-    """
-    functions = skill.get("functions") or []
-    targets = sorted({f.get("funcTargetType", "unknown") for f in functions})
-    if any(f.get("funcType") in {"skillSelect", "skillSelectToAvoid", "changeServant"} for f in functions):
-        return "unknown", targets
-    if set(targets) & {"ptOne", "ptOneOther"}:
-        return "ally", targets
-    known_automatic = {
-        "self", "ptAll", "ptFull", "ptOther", "ptOtherFull", "ptRandom",
-        "ptOneAnotherRandom", "ptSelfAnotherRandom", "ptSelfAnotherFirst", "ptSelfAnotherLast",
-        "ptSelfBefore", "ptSelfAfter", "ptOneHpLowestValue", "ptOneHpLowestRate",
-        "enemy", "enemyAll", "enemyAnother", "enemyFull", "enemyOther", "enemyOtherFull",
-        "enemyRandom", "enemyOneAnotherRandom", "enemyOneNoTargetNoAction", "enemyRange",
-        "fieldOther", "fieldAll", "fieldRandom", "noTarget", "commandTypeSelfTreasureDevice",
-        "handCommandcardRandomOne",
-    }
-    return ("none" if targets and set(targets) <= known_automatic else "unknown"), targets
-
-
-def compact_skill(skill: dict, chinese: dict, num: int | None = None) -> dict:
-    target, targets = skill_target(skill)
-    localized = chinese.get(skill["id"], {})
-    icon_url = skill.get("icon")
-    return {
-        "id": skill["id"], "num": num if num is not None else skill.get("num"),
-        "name": localized.get("name") or skill.get("name") or f"技能 {skill['id']}",
-        "nameJp": skill.get("name", ""),
-        "icon": Path(urllib.parse.urlsplit(icon_url).path).name if icon_url else None,
-        "target": target, "targets": targets,
-        "detail": localized.get("detail") or skill.get("detail", ""),
-        "coolDown": skill.get("coolDown", []),
-        "priority": skill.get("priority", 0),
-        "condLimitCount": skill.get("condLimitCount", 0),
-    }
-
-
-def compact_np(np: dict, chinese: dict) -> dict:
-    localized = chinese.get(np["id"], {})
-    card = np.get("card")
-    # Atlas CardType is its numeric string enum, matching Chaldea integers.
-    card_type = int(card) if str(card) in {"1", "2", "3"} else None
-    return {"id": np["id"], "name": localized.get("name") or np.get("name", ""),
-            "nameJp": np.get("name", ""), "cardType": card_type,
-            "priority": np.get("priority", 0), "condLimitCount": np.get("condLimitCount", 0)}
 
 
 def select_default_np(nps: list[dict], chinese: dict) -> dict | None:
@@ -274,6 +253,30 @@ def update_mash_forms(catalog: dict, exports: dict) -> bool:
     return changed
 
 
+def apply_olga_forms(target: dict, record: dict) -> None:
+    """Project only verified JP skill slots, stage names and artwork into the catalog."""
+    skills = {s["id"]: s["num"] for s in record["skills"]}
+    names = record["ascensionAdd"]["overWriteServantName"]["ascension"]
+    faces = record["extraAssets"]["faces"]["ascension"]
+    forms = []
+    aliases = set(target.get("searchAliases", []))
+    for form in OLGA_FORMS:
+        if (record["id"] != OLGA_ID or target["id"] != OLGA_ID
+                or [skills.get(i) for i in form.skills] != [1, 2, 3]
+                or not any(np["id"] == 4000101 for np in record["noblePhantasms"])
+                or names.get(str(form.limit), record["name"]) != form.name_jp):
+            raise ValueError(f"Check Olga's cached skill, NP and name data for {form.label}")
+        aliases.update((form.name, form.name_jp, "所长"))
+        face = faces[str(form.portrait)]
+        forms.append({"key": form.key, "label": form.label, "limitCount": form.limit,
+                      "limitCounts": list(form.limits), "rarity": record["rarity"], "cost": record["cost"],
+                      "skillIds": list(form.skills), "tdId": 4000101, "defaultForLimit": True,
+                      "supportName": form.name, "supportNameJp": form.name_jp,
+                      "portraitAscension": form.portrait,
+                      "image": Path(urllib.parse.urlsplit(face).path).name})
+    target.update(forms=forms, defaultFormKey="olga", searchAliases=sorted(aliases))
+
+
 def compile_catalog(exports: dict, local_servants: list[dict]) -> tuple[dict, dict[str, str]]:
     """Pure transformation used by tests as well as the maintenance command."""
     jp = {str(item["id"]): item for item in exports["JP/nice_servant"]}
@@ -314,6 +317,8 @@ def compile_catalog(exports: dict, local_servants: list[dict]) -> tuple[dict, di
         })
         if int(sid) == 800100:
             servants[-1].update({"forms": compile_mash_forms(record), "defaultFormKey": "normal"})
+        elif int(sid) == OLGA_ID:
+            apply_olga_forms(servants[-1], record)
     equips = {}
     for region in ("JP", "CN"):
         for item in exports.get(f"{region}/basic_equip", []):
@@ -339,7 +344,82 @@ def compile_catalog(exports: dict, local_servants: list[dict]) -> tuple[dict, di
         mystics.append({"id": item["id"], "name": translated.get("name") or item["name"],
                         "nameJp": item["name"], "image": filename, "skills": skills,
                         "orderChange": item["id"] in ORDER_CHANGE_IDS})
+    compile_mystic_skills(mystics, exports["JP/nice_mystic_code"])
     return {"servants": servants, "equips": sorted(equips.values(), key=lambda e: e["id"]), "mysticCodes": mystics}, media
+
+
+def load_export(path: Path, url: str) -> tuple[list | dict, dict]:
+    raw = path.read_bytes()
+    return json.loads(raw), {"url": url, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+
+
+def compile_battle_formula(exports: dict) -> dict:
+    cards = exports["JP/NiceCard"]
+    card_rates = {}
+    for color, card_id in (("A", "1"), ("B", "2"), ("Q", "3"), ("Extra", "4")):
+        card_rates[color] = {
+            position: {field: row[field] for field in ("adjustAtk", "adjustTdGauge", "addTdGauge")}
+            for position, row in cards[card_id].items()
+        }
+    constants = exports["JP/NiceConstant"]
+    return {
+        "classRelation": exports["JP/NiceClassRelation"],
+        "classAttackRate": exports["JP/NiceClassAttackRate"],
+        "attributeRelation": exports["JP/NiceAttributeRelation"],
+        "card": card_rates,
+        "constants": {name: constants[name] for name in (
+            "ATTACK_RATE", "ATTACK_RATE_RANDOM_MIN", "ATTACK_RATE_RANDOM_MAX",
+            "CRITICAL_TD_POINT_RATE", "OVER_KILL_NP_RATE", "CHAINBONUS_ARTS_RATE", "FULL_TD_POINT",
+        )},
+    }
+
+
+def add_battle_knowledge(catalog: dict, exports: dict, sources: list, linked_paths: list[Path]) -> tuple[dict, dict]:
+    linked = {}
+    linked_sources = []
+    for path in linked_paths:
+        raw = path.read_bytes()
+        skill = json.loads(raw)
+        linked[skill["id"]] = skill
+        linked_sources.append({"id": skill["id"], "sha256": hashlib.sha256(raw).hexdigest()})
+    local = json.loads((ROOT / "agent/custom/servant_list.json").read_text(encoding="utf-8"))["servants"]
+    names = {str(row["id"]): row["name"] for row in local}
+    compiled, report = compile_knowledge(
+        catalog, exports["JP/nice_servant"], exports["CN/nice_servant"], KNOWLEDGE_BATCH, linked, names,
+    )
+    compiled["battleFormula"] = compile_battle_formula(exports)
+    knowledge_urls = {f"{API}/export/{key}.json"
+                      for key in ("JP/nice_servant", "CN/nice_servant", *FORMULA_EXPORTS)}
+    compiled["knowledgeVersion"] = {
+        "schema": 1, "exports": [source for source in sources if source["url"] in knowledge_urls],
+        "linkedSkills": sorted(linked_sources, key=lambda source: source["id"]),
+    }
+    return compiled, report
+
+
+def dump_catalog(path: Path, catalog: dict):
+    """Keep each generated catalog row on its own line for data review."""
+    def compact(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    sections = []
+    for key, value in catalog.items():
+        if isinstance(value, list):
+            rows = ",\n".join("    " + compact(row) for row in value)
+            rendered = f"[\n{rows}\n  ]" if value else "[]"
+        elif key == "battleFormula":
+            tables = []
+            for table, entries in value.items():
+                rows = ",\n".join(f"      {compact(name)}:{compact(entry)}" for name, entry in entries.items())
+                tables.append(f"    {compact(table)}:{{\n{rows}\n    }}")
+            rendered = "{\n" + ",\n".join(tables) + "\n  }"
+        else:
+            rendered = compact(value)
+        sections.append(f"  {compact(key)}:{rendered}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text("{\n" + ",\n".join(sections) + "\n}\n", encoding="utf-8", newline="\n")
+    temporary.replace(path)
 
 
 def main():
@@ -349,6 +429,10 @@ def main():
     parser.add_argument("--download-images", action="store_true", help="Keep cached exports and download missing images only")
     parser.add_argument("--np-defaults-only", action="store_true", help="Offline: update only existing catalog np defaults from cached JP/CN Nice data")
     parser.add_argument("--mash-forms-only", action="store_true", help="Offline: update only Mash form metadata from the existing JP Nice cache")
+    parser.add_argument("--knowledge-only", action="store_true", help="Offline: compile battle knowledge into the existing editor catalog")
+    parser.add_argument("--jp-nice", type=Path, help="Use a specific cached JP nice_servant export with --knowledge-only")
+    parser.add_argument("--cn-nice", type=Path, help="Use a specific cached CN nice_servant export with --knowledge-only")
+    parser.add_argument("--linked-skill", action="append", type=Path, default=[], help="Read a cached Atlas NiceSkill for a linked effect")
     parser.add_argument("--image-workers", type=int, default=4, choices=range(1, 9), help="Concurrent small-image downloads (1-8)")
     parser.add_argument("--direct", action="store_true", help="Bypass proxy for this maintenance run only")
     parser.add_argument("--curl", action="store_true", help="Use native curl TLS for small images (optional)")
@@ -359,6 +443,10 @@ def main():
         parser.error("--np-defaults-only cannot download or refresh resources")
     if args.mash_forms_only and (args.refresh or args.download_images or args.np_defaults_only):
         parser.error("--mash-forms-only cannot combine with downloads or other partial updates")
+    if args.knowledge_only and (args.refresh or args.download_images or args.np_defaults_only or args.mash_forms_only):
+        parser.error("--knowledge-only reads cached data and cannot combine with other update modes")
+    if (args.jp_nice or args.cn_nice) and not args.knowledge_only:
+        parser.error("Explicit Nice exports require --knowledge-only")
     DIRECT_CONNECTION = args.direct
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -366,7 +454,8 @@ def main():
     cache.mkdir(parents=True, exist_ok=True)
     sources = []
     exports = {}
-    keys = [f"{region}/{name}" for region in ("JP", "CN") for name in ("nice_servant", "basic_equip", "nice_mystic_code")]
+    keys = [f"{region}/{name}" for region in ("JP", "CN")
+            for name in ("nice_servant", "basic_equip", "nice_mystic_code")]
 
     def load(key):
         region, name = key.split("/")
@@ -379,8 +468,28 @@ def main():
             raw = request(url)
             json.loads(raw)
             path.write_bytes(raw)
-        raw = path.read_bytes()
-        return key, json.loads(raw), {"url": url, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+        data, source = load_export(path, url)
+        return key, data, source
+
+    if args.knowledge_only:
+        for region, override in (("JP", args.jp_nice), ("CN", args.cn_nice)):
+            key = f"{region}/nice_servant"
+            if override is not None:
+                exports[key], source = load_export(override, f"{API}/export/{key}.json")
+            else:
+                _, exports[key], source = load(key)
+            sources.append(source)
+        for key in FORMULA_EXPORTS:
+            _, exports[key], source = load(key)
+            sources.append(source)
+        path = output / "catalog.json"
+        catalog, report = add_battle_knowledge(json.loads(path.read_text(encoding="utf-8")),
+                                               exports, sources, args.linked_skill)
+        dump_catalog(path, catalog)
+        write_planner_data(output / "ai_team_planner.json", catalog, exports, sources)
+        dump(output / "knowledge_coverage.json", report, pretty=True)
+        print(f"Compiled {report['servants']} servants. Parsed {report['parsed']}/{report['functions']} effects.")
+        return
 
     if args.mash_forms_only:
         _, exports["JP/nice_servant"], _ = load("JP/nice_servant")
@@ -406,7 +515,7 @@ def main():
         return
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        for key, data, source in pool.map(load, keys):
+        for key, data, source in pool.map(load, (*keys, *FORMULA_EXPORTS)):
             exports[key] = data
             sources.append(source)
     infos = {}
@@ -422,7 +531,10 @@ def main():
                           "atlas": {region: {k: v for k, v in info.items() if k in {"hash", "timestamp", "dataVer", "dateVer"}}
                                     for region, info in infos.items()}}
     # Make real card/skill facts available even if an optional PNG is slow.
-    dump(output / "catalog.json", catalog)
+    catalog, report = add_battle_knowledge(catalog, exports, sources, args.linked_skill)
+    dump_catalog(output / "catalog.json", catalog)
+    write_planner_data(output / "ai_team_planner.json", catalog, exports, sources)
+    dump(output / "knowledge_coverage.json", report, pretty=True)
     source_manifest = {"version": catalog["version"], "sources": sources,
                        "servantCatalogSha256": hashlib.sha256(local_path.read_bytes()).hexdigest(),
                        "missingServantIds": sorted({int(row["id"]) for row in local} - {row["id"] for row in catalog["servants"]}),
@@ -453,7 +565,6 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.image_workers) as pool:
         for image, missing in pool.map(image_load, sorted(images.items())):
             source_manifest["media" if image else "missingMedia"].append(image or missing)
-    dump(output / "catalog.json", catalog)
     dump(output / "sources.json", source_manifest, pretty=True)
     print(f"Built {len(catalog['servants'])} servants, {len(catalog['equips'])} equips, {len(catalog['mysticCodes'])} mystic codes; "
           f"{len(source_manifest['media'])} PNGs, {len(source_manifest['missingMedia'])} missing", flush=True)

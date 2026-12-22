@@ -29,7 +29,7 @@ class NativeCardStrategy:
     """可选的完整三张卡组合评分；默认关闭，不影响现有选卡。
 
     权重是相对偏好，不是伤害/NP收益的模拟值。只使用已识别的卡色、
-    归属与行动状态，以及显式配置的宝具颜色；没有信息时不能推断。
+    归属与行动状态，以及已识别或显式配置的宝具颜色。
     从者 ID 优先级随实际归属移动；preferred_slots 指当前前排位置 1..3。
     两个优先列表均按先后递减，同一张卡取两者较高值，不重复加分。
     """
@@ -40,6 +40,7 @@ class NativeCardStrategy:
     same_color_chain_weight: float = 5.0
     preferred_servant_ids: Tuple[str, ...] = ()
     preferred_slots: Tuple[int, ...] = ()
+    # Accepted for old custom JSON; hard priority no longer mixes this into chains.
     servant_priority_weight: float = 6.0
     # 空配置沿用 CardPolicy.color_priority；JSON 使用 {"B":3,"A":2,"Q":1}。
     color_weights: Tuple[Tuple[CardColor, float], ...] = ()
@@ -52,6 +53,13 @@ class NativeCardStrategy:
     # It only scores fill candidates; explicit plan cards always stay fixed.
     avoid_np_color_before_np: bool = False
     np_color_preservation_weight: float = 20.0
+    # Hard ordering between the two dimensions; never simulated by one weight.
+    # Only automatic ordinary-card fills participate in servant preference.
+    fill_priority: str = "chain"
+    # Within the chain dimension, maximize usable Quick face cards before scoring.
+    prefer_quick_cards: bool = False
+    # Match a planned NP colour, or prioritize a complete same-colour chain on extra turns.
+    prefer_same_color: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,6 +84,13 @@ class SkillPolicy:
     skip_skill_indexes: Tuple[int, ...] = ()
     # 是否使用御主技能（默认 False：只使用英灵技能）
     use_master_skills: bool = False
+
+    def allows_auto_skill(self, slot: int, index: int, selected: int) -> bool:
+        """感知与自动施法按相同顺序筛选。仅已选中的可用技能占用回合额度。"""
+        return (self.auto_servant_skills
+                and (not self.servant_slots or slot in self.servant_slots)
+                and index not in self.skip_skill_indexes
+                and (self.max_skills_per_turn <= 0 or selected < self.max_skills_per_turn))
 
 
 @dataclass(frozen=True)

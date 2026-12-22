@@ -1,15 +1,20 @@
+import {stringList,baseBondProjection,conditionalProjections,bondLookupForms,type BondProjection} from './bondProjection';
+import {combineForms,matchingForms,matchScope,type Target} from './bondLookupModel';
 import {projectServantForm} from './servantForms';
 import type {ServantForm} from './servantForms';
-import {isAutoAttackCard,setAttackCard} from './attackCards';
+import {isAnyServantAttackCard,isAutoAttackCard,setAttackCard} from './attackCards';
 import {defaultAdvancedStrategy} from './advancedStrategy';
 import {setEquipCandidate} from './equipRequirements';
 import {bindSpecialSkillChoices,rebuildSpecialSkillChoices,markSpecialSkillChoicesRebuilt} from './specialSkillChoices';
 import type {SpecialSkillChoiceBinding,SpecialSkillChoiceCatalog} from './specialSkillChoices';
 import {matchEquipAdvanced} from './equipFilters';
 import type {EquipAdvancedFilters,EquipFilterCatalog,EquipFilterMetadata} from './equipFilters';
-import {actionRosterAt,actorBinding,availableActionActor,bindActionActors,isRetire,materializeActionActors,resolveActionActor,usesActorGuards,validActorBinding} from './actionRoster';
+import {actionRosterAt,actionSlotLayout,actorBinding,availableActionActor,battleSlotNumber,bindActionActors,initialActionRoster,isRetire,materializeActionActors,resolveActionActor,usesActorGuards,validActorBinding} from './actionRoster';
 import type {ActionActor,ActorCardBinding} from './actionRoster';
+import {hasServantIdentity,isUnspecifiedSupport,isSupportMember,partyMembers} from './partyMembers';
+import {hasSupportStarMapRequirement,supportStarMapFields} from './supportStarMap';
 export {isRetire} from './actionRoster';
+export {hasServantIdentity,isUnspecifiedSupport,isSupportMember} from './partyMembers';
 
 export type Json = Record<string, any>;
 export interface ServantBond {tags?:string[]|null;tags_by_ascension?:Record<string,string[]>|null;tags_by_costume?:string[]|Record<string,string[]>|null;alignment?:string|null;attribute?:string|null;gender?:string|null;sub_attribute?:string|null;[key:string]:unknown}
@@ -18,33 +23,43 @@ export interface ServantNPFilter {types?:string[];cards?:string[];variants?:NPFi
 export interface Servant { forms?:ServantForm[];defaultFormKey?:string;formLabel?:string; id:number; name:string; nameJp?:string; collectionNo?:number; classKey?:string; className?:string; rarity?:number;cost?:number|null; image?:string|null; portrait?:string|null; statusImage?:string|null; classIcon?:string|null; cards?:number[]; aliases?:(string|number)[]; searchAliases?:string[]; skills?:{id:number;num?:number;name:string;icon?:string;target?:string;targets?:string[];coolDown?:number[]}[]; skillVariants?:Json[]; appendSkills?:Json[]; np?:Json; npVariants?:Json[];bond?:ServantBond|null;npFilter?:ServantNPFilter|null }
 export interface Equip {id:number;name:string;nameJp?:string;collectionNo?:number;rarity?:number;cost?:number|null;image?:string|null;imageWidth?:number;imageHeight?:number;recognizable?:boolean;supportImage?:string|null;supportExtension?:boolean;supportRecognition?:{limitBreak:boolean;nonLimitBreak:boolean};common?:boolean;commonSources?:string[];filters?:EquipFilterMetadata}
 export interface Mystic {id:number;name:string;image?:string|null;skills?:Json[];orderChange?:boolean}
-export interface Catalog {servants:Servant[];equips:Equip[];mysticCodes:Mystic[];uiAssets?:{classes?:Record<string,string>;support?:string|null;background?:string|null;npFrames?:{arts?:string;buster?:string;quick?:string};masterSkill?:string|null;masterFrame?:string|null;masterEquipFrame?:string|null};inventory?:{servants?:number[];equips?:number[];[key:string]:any};version?:string|Json;specialSkillChoices?:SpecialSkillChoiceCatalog;equipFilters?:EquipFilterCatalog}
+export interface Catalog {servants:Servant[];equips:Equip[];mysticCodes:Mystic[];uiAssets?:{classes?:Record<string,string>;support?:string|null;background?:string|null;npFrames?:{arts?:string;buster?:string;quick?:string};masterSkill?:string|null;masterFrame?:string|null;masterEquipFrame?:string|null};inventory?:{servants?:number[];equips?:number[];servantBondLevels?:Record<string,number>;[key:string]:any};version?:string|Json;specialSkillChoices?:SpecialSkillChoiceCatalog;equipFilters?:EquipFilterCatalog}
 export interface Entry {raw: any; replacement?:any; paired?:boolean; index:number;specialChoice?:SpecialSkillChoiceBinding;actorBinding?:ActionActor;cardActorBindings?:ActorCardBinding[]}
 export interface Turn {entries:Entry[]}
 export const clone = <T,>(v:T):T => structuredClone(v);
 export const newBattle = ():Json => ({team:{name:'未命名方案',onFieldSvts:[null,null,null],backupSvts:[null,null,null],mysticCode:{mysticCodeId:210,level:10}},actions:[],maaAdvancedStrategy:defaultAdvancedStrategy()});
+export function updateValue(object:Json,key:string,value:unknown){if(value===undefined)delete object[key];else object[key]=value;}
 export const newServantDefaults=():Json=>({supportType:'none',skillLvs:[10,10,10],appendLvs:[0,0,0,0,0]});
-export function hasServantIdentity(member:Json|null|undefined):member is Json&{svtId:number} {
- return typeof member?.svtId==='number'&&Number.isSafeInteger(member.svtId)&&member.svtId>0;
-}
-export function isUnspecifiedSupport(member:Json|null|undefined):boolean {
- return member?.supportType==='friend'&&(member.svtId==null||member.svtId===0);
-}
 export function memberLabel(member:Json|null|undefined,catalog:Catalog):string {
- if(isUnspecifiedSupport(member))return '助战（仅要求礼装）';
+ if(isUnspecifiedSupport(member))return hasSupportStarMapRequirement(member)?'助战（未指定从者）':'助战（仅要求礼装）';
  if(hasServantIdentity(member)){const servant=servantFor(catalog,member!.svtId,member);return servant?`${servant.name}${servant.formLabel?`【${servant.formLabel}】`:''}`:`从者 #${member!.svtId}`;}
  return '未配置从者';
 }
-/** Explicitly remove identity requirements, retaining CE and unrelated imported fields. */
+// Unspecified supports already include 助战 in their fallback name.
+export const showSupportBadge=(member:Json|null|undefined)=>hasServantIdentity(member)&&isSupportMember(member);
+export function battleMemberLabel(member:Json|null|undefined,catalog:Catalog):string {
+ const name=memberLabel(member,catalog);
+ return showSupportBadge(member)?`【助战】${name}`:name;
+}
+/** Explicitly remove identity requirements, retaining CE, star-map limits and unrelated fields. */
 export function clearSupportServantRequirement(member:Json):void {
  if(member?.supportType!=='friend')throw new Error('仅好友助战支持不要求从者。');
- for(const key of ['svtId','limitCount','transformVal','skillLvs','skillIds','appendLvs','tdId','tdLv','lv','atkFou','hpFou','fixedAtk','fixedHp','cardStrengthens','commandCodeIds','disabledExtraSkills','allowedExtraSkills','customPassives','customPassiveLvs'])delete member[key];
+ for(const key of ['svtId','supportClassFilter','limitCount','transformVal','skillLvs','skillIds','appendLvs','tdId','tdLv','lv','atkFou','hpFou','fixedAtk','fixedHp','cardStrengthens','commandCodeIds','disabledExtraSkills','allowedExtraSkills','customPassives','customPassiveLvs'])delete member[key];
 }
-export function setMemberEquipRequirement(data:Json,slot:number,key:string,id:number,newTeamDefault=false):void {
+export function setMemberSupportType(member:Json,type:string):void {
+ if(type)member.supportType=type;
+ else delete member.supportType;
+ if(!type||type==='none'){
+  delete member.supportClassFilter;
+  for(const {key} of supportStarMapFields)delete member[key];
+ }
+}
+export function setMemberEquipRequirement(data:Json,slot:number,key:string,id:number,newTeamDefault=false,createSupport=false):void {
  if(!Number.isInteger(slot)||slot<0||slot>=6||!['equip1','equip2','equip3'].includes(key)||!Number.isSafeInteger(id)||id<=0)throw new Error('礼装或槽位无效，请重新选择。');
  let member=members(data)[slot];
+ if(createSupport&&(member||key!=='equip1'||members(data).some(isSupportMember)))throw new Error('无法在这个位置新增助战。请确认槽位为空，且队伍中没有其他助战，再选择礼装。');
  if(!member){
-  if(newTeamSupportSlot(data,newTeamDefault)!==slot)throw new Error('请先选择从者，或将这个位置设为仅要求礼装的助战。');
+  if(!createSupport&&newTeamSupportSlot(data,newTeamDefault)!==slot)throw new Error('请先选择从者，或将这个位置设为仅要求礼装的助战。');
   member={supportType:'friend'};
  }
  setEquipCandidate(member,key,0,id);setMember(data,slot,member);
@@ -57,13 +72,45 @@ export function assertEditable(value:any):asserts value is Json {
  if(value.team?.mysticCode!=null&&!object(value.team.mysticCode))throw new Error('mysticCode 必须是对象或 null。');
  if(value.actions!=null&&!Array.isArray(value.actions))throw new Error('actions 必须是数组。');
  if(value.delegate!=null&&!object(value.delegate))throw new Error('delegate 必须是对象或 null。');
- for(const a of value.actions??[]){if(a?.type==='attack'&&a.attacks!=null){if(!Array.isArray(a.attacks))throw new Error('attack.attacks 必须是数组。');if(a.attacks.some((c:any)=>!object(c)))throw new Error('attack.attacks 包含无效出卡项，请先修正。');}if(['skill','attack'].includes(a?.type)&&a.options!=null&&!object(a.options))throw new Error('动作 options 必须是对象或 null。');}
+ for(const a of value.actions??[]){
+  if(a?.maaExtraTurns===undefined)continue;
+  if(a.type!=='attack'||!Array.isArray(a.maaExtraTurns))throw new Error('额外回合未放在主回合的攻击组中，无法确定所属回合。请核对原方案后重新导入。');
+  for(const [i,extra] of a.maaExtraTurns.entries()){
+   if(!object(extra)||extra.maaExtraTurns!==undefined||!Array.isArray(extra.actions)||extra.actions.at(-1)?.type!=='attack'||
+     extra.actions.some((step:any,index:number)=>!object(step)||step.maaExtraTurns!==undefined||step.type==='attack'&&index!==extra.actions.length-1))
+    throw new Error(`额外回合 ${i+1} 的步骤无法读取。请检查原方案，每个额外回合只能在最后保留一个攻击组，且不能嵌套额外回合，然后重新导入。`);
+   if(extra.delegate!=null&&!object(extra.delegate))throw new Error(`额外回合 ${i+1} 的换人或技能选项无法读取。请核对原方案中该回合的设置后重新导入。`);
+  }
+ }
+ for(const a of allPlanActions(value)){if(a?.type==='attack'&&a.attacks!=null){if(!Array.isArray(a.attacks))throw new Error('attack.attacks 必须是数组。');if(a.attacks.some((c:any)=>!object(c)))throw new Error('attack.attacks 包含无效出卡项，请先修正。');}if(['skill','attack'].includes(a?.type)&&a.options!=null&&!object(a.options))throw new Error('动作 options 必须是对象或 null。');}
 }
-export const members = (data:Json):any[] => [...Array.from({length:3},(_,i)=>data.team?.onFieldSvts?.[i]??null),...Array.from({length:3},(_,i)=>data.team?.backupSvts?.[i]??null)];
+/** All stored actions, including optional branches, for formation-wide edits. */
+export function allPlanActions(data:Json):Json[] {
+ return (data.actions??[]).flatMap((a:Json)=>[a,...(a?.maaExtraTurns??[]).flatMap((extra:Json)=>extra.actions)]);
+}
+export const isMasterSkill=(action:Json)=>action?.type==='skill'&&action.svt==null;
+export function clearMysticCode(data:Json){
+ data.team??={};
+ data.team.mysticCode=null;
+ // 编队和战斗执行器在队伍未指定时还会读取旧版顶层礼装。
+ delete data.mysticCode;
+}
+export function removeMasterSteps(data:Json){
+ const scopes=[data,...(data.actions??[]).flatMap((action:Json)=>action?.maaExtraTurns??[])];
+ for(const scope of scopes){
+  if(scope.delegate?.replaceMemberIndexes!=null)delete scope.delegate.replaceMemberIndexes;
+  if(!scope.actions?.some(isMasterSkill))continue;
+  const endsWithMaster=isMasterSkill(scope.actions.at(-1));
+  scope.actions=scope.actions.filter((step:Json)=>!isMasterSkill(step));
+  // 仅包含御主技能且未显式出卡的末回合也要保留。
+  if(endsWithMaster&&(!scope.actions.length||scope.actions.at(-1)?.type==='attack'))scope.actions.push({type:'attack',attacks:[]});
+ }
+}
+export const members = (data:Json):any[] => partyMembers(data);
 /** A new editor session may suggest support without recording a member in an empty slot. */
 export function newTeamSupportSlot(data:Json,enabled:boolean):0|null {
  const roster=members(data);
- return enabled===true&&roster[0]===null&&!roster.some(m=>m&&['friend','npc','fixed'].includes(m.supportType))?0:null;
+ return enabled===true&&roster[0]===null&&!roster.some(isSupportMember)?0:null;
 }
 export function restoreNewTeamFirstSupport(value:unknown,sourceName?:unknown):boolean {
  return value===true&&(sourceName==null||sourceName==='');
@@ -80,39 +127,10 @@ export function swapMembers(data:Json,first:number,second:number) {
  if(first===second)return;
  const roster=members(data);setMember(data,first,roster[second]);setMember(data,second,roster[first]);
 }
-export interface ServantAdvancedFilters {alignment?:string;attribute?:string;gender?:string;subAttribute?:string;npType?:string;npCard?:string;tags?:string[];includeConditional?:boolean}
+export interface ServantAdvancedFilters {alignment?:string;attribute?:string;gender?:string;subAttribute?:string;npType?:string;npCard?:string;tags?:string[];bondTargets?:Target[];bondMode?:"all"|"any";includeConditional?:boolean}
 export const newServantAdvancedFilters=():ServantAdvancedFilters=>({alignment:'',attribute:'',gender:'',subAttribute:'',npType:'',npCard:'',tags:[],includeConditional:false});
-export function advancedFilterCount(filters:ServantAdvancedFilters):number {return ['alignment','attribute','gender','subAttribute','npType','npCard'].filter(key=>!!filters[key as keyof ServantAdvancedFilters]).length+new Set(filters.tags??[]).size;}
+export function advancedFilterCount(filters:ServantAdvancedFilters):number {return ['alignment','attribute','gender','subAttribute','npType','npCard'].filter(key=>!!filters[key as keyof ServantAdvancedFilters]).length+new Set(filters.tags??[]).size+new Set(filters.bondTargets??[]).size;}
 export interface ServantAdvancedMatch {matches:boolean;conditionalOnly:boolean;matchedForms:string[]}
-const stringList=(value:unknown):string[]=>Array.isArray(value)?value.filter((item):item is string=>typeof item==='string'):[];
-const alignmentValues=new Set(['lawful','neutral','chaotic']);
-const attributeValues=new Set(['good','balanced','evil','summer','madness']);
-const genderValues=new Set(['male','female','unknown']);
-const subAttributeValues=new Set(['sky','earth','human','star','beast']);
-interface BondProjection {tags:Set<string>;alignment:Set<string>;attribute:Set<string>;gender:Set<string>;subAttribute:Set<string>}
-function bondTagProjection(tags:unknown):BondProjection {
- const result:BondProjection={tags:new Set(),alignment:new Set(),attribute:new Set(),gender:new Set(),subAttribute:new Set()};
- for(const raw of stringList(tags)){
-  result.tags.add(raw);
-  if(alignmentValues.has(raw))result.alignment.add(raw);
-  if(attributeValues.has(raw))result.attribute.add(raw);
-  if(genderValues.has(raw))result.gender.add(raw);
-  // Only known alignment compounds are decomposed. star_power and beast tags
-  // must never be mistaken for a sub-attribute or class/species.
-  const compound=raw.match(/^(lawful|neutral|chaotic)_(good|neutral|balanced|evil|summer|madness|male|female|unknown)$/);
-  if(compound){result.alignment.add(compound[1]);const value=compound[2]==='neutral'?'balanced':compound[2];result.tags.add(compound[1]);result.tags.add(value);if(attributeValues.has(value))result.attribute.add(value);if(genderValues.has(value))result.gender.add(value);}
- }
- return result;
-}
-function baseBondProjection(bond:ServantBond|undefined|null):BondProjection {
- const result=bondTagProjection(bond?.tags);
- if(bond?.alignment&&alignmentValues.has(bond.alignment))result.alignment.add(bond.alignment);
- const attribute=bond?.attribute==='neutral'?'balanced':bond?.attribute;
- if(attribute&&attributeValues.has(attribute))result.attribute.add(attribute);
- if(bond?.gender&&genderValues.has(bond.gender))result.gender.add(bond.gender);
- if(bond?.sub_attribute&&subAttributeValues.has(bond.sub_attribute))result.subAttribute.add(bond.sub_attribute);
- return result;
-}
 function projectionMatches(projection:BondProjection,filters:ServantAdvancedFilters):boolean {
  return (!filters.alignment||projection.alignment.has(filters.alignment))&&(!filters.attribute||projection.attribute.has(filters.attribute))&&(!filters.gender||projection.gender.has(filters.gender))&&(!filters.subAttribute||projection.subAttribute.has(filters.subAttribute))&&(filters.tags??[]).every(tag=>projection.tags.has(tag));
 }
@@ -139,26 +157,16 @@ export function npFilterSummary(servant:Servant):string {
  const cards=[...new Set(stringList(facts.cards).map(normalizedNPCard))].filter(Boolean);
  return [types.length?`类型参考：${types.join(' / ')}`:'',cards.length?`色卡参考：${cards.join(' / ')}`:''].filter(Boolean).join(' · ');
 }
-function cloneProjection(value:BondProjection):BondProjection {return {tags:new Set(value.tags),alignment:new Set(value.alignment),attribute:new Set(value.attribute),gender:new Set(value.gender),subAttribute:new Set(value.subAttribute)};}
-function conditionalProjections(base:BondProjection,groups:[string,string[]][]):[string,BondProjection][] {
- const conditions=groups.map(([name,tags])=>({name,projection:bondTagProjection(tags)}));
- const seed=cloneProjection(base),touchedTags=new Set(conditions.flatMap(item=>[...item.projection.tags]));
- for(const tag of touchedTags)seed.tags.delete(tag);
- if(conditions.some(item=>item.projection.alignment.size))seed.alignment.clear();
- if(conditions.some(item=>item.projection.attribute.size))seed.attribute.clear();
- // A redundant lawful_female tag does not negate an explicit scalar female in
- // another ascension. Rebuild gender only when conditions give a conflicting
- // value; male/female tags and unknown can legitimately coexist in the base.
- const conflictingGender=conditions.some(item=>[...item.projection.gender].some(value=>!base.gender.has(value)));
- if(conflictingGender)seed.gender.clear();
- return conditions.map(({name,projection})=>{
-  const result=cloneProjection(seed);
-  for(const key of ['tags','alignment','attribute','gender'] as const)for(const value of projection[key])result[key].add(value);
-  return [name,result];
- });
-}
 export function matchServantAdvanced(servant:Servant,filters:ServantAdvancedFilters):ServantAdvancedMatch {
  if(!matchesNPFilter(servant,filters))return {matches:false,conditionalOnly:false,matchedForms:[]};
+ if(filters.bondTargets?.length){
+  const projections=bondLookupForms(servant.bond);
+  const scopes=combineForms(filters.bondTargets.map(target=>matchScope(projections,target)),filters.bondMode??'all');
+  const traits=matchingForms(projections,form=>projectionMatches(form,filters));
+  const common=combineForms([scopes,traits],'all');
+  const matchedForms=common===null?[]:!common.length?['基础']:filters.includeConditional?common:[];
+  return {matches:matchedForms.length>0,conditionalOnly:!!matchedForms.length&&!!common?.length,matchedForms};
+ }
  const bond=servant.bond,base=baseBondProjection(bond),baseMatches=projectionMatches(base,filters),matchedForms:string[]=baseMatches?['基础']:[];
  if(filters.includeConditional&&bond){
   const asc=bond.tags_by_ascension;
@@ -203,6 +211,7 @@ export function writeTurns(data:Json,turns:Turn[],catalog?:Catalog) {
  if(Object.keys(rebuilt.updates).length){data.delegate??={};Object.assign(data.delegate,rebuilt.updates);}markSpecialSkillChoicesRebuilt(data,rebuilt.diagnostics);return rebuilt.diagnostics;
 }
 export function appendSkillEntry(data:Json,turnIndex:number,entry:Entry,catalog?:Catalog):number {
+ if(isMasterSkill(entry.raw)&&!data.team?.mysticCode?.mysticCodeId)throw new Error('未选择御主礼装，无法安排御主技能。请先在“编队配置”中选择御主礼装。');
  const turns=clone(turnsOf(data,catalog));
  if(!Number.isInteger(turnIndex)||turnIndex<0||turnIndex>turns.length)throw new Error('回合不存在，请重新选择回合。');
  if(entry.raw?.type==='attack')throw new Error('技能步骤不能替代本回合的攻击组。');
@@ -229,7 +238,8 @@ export function rosterAt(data:Json,index:number):any[] {
  return actionRosterAt(data,index).map(actor=>actor.member);
 }
 export function actionMemberAt(data:Json,index:number,raw:any=data.actions?.[index]):Json|null {
- if(validActorBinding(raw?.actor)){const member=members(data)[raw.actor.initialSlot]??null;return raw.actor.svtId!==undefined&&member?.svtId!==raw.actor.svtId?{svtId:raw.actor.svtId}:member;}
+ if(isAnyServantAttackCard(raw))return null;
+ if(validActorBinding(raw?.actor)){const member=initialActionRoster(data)[raw.actor.initialSlot]?.member??null;return member?.svtId!==raw.actor.svtId?{svtId:raw.actor.svtId}:member;}
  return actionRosterAt(data,index)[raw?.svt]?.member??null;
 }
 export function bindEntryActor(entry:Entry,data:Json,svt:number|null):void {
@@ -242,14 +252,14 @@ export function bindEntryActor(entry:Entry,data:Json,svt:number|null):void {
  if(Object.hasOwn(entry.raw,'actor')||usesActorGuards(data))entry.raw.actor=clone(binding);
 }
 export function bindCardActor(card:Json,data:Json,index:number):void {
- if(isAutoAttackCard(card))return;
+ if(isAutoAttackCard(card)||isAnyServantAttackCard(card))return;
  const binding=actorBinding(actionRosterAt(data,index)[card.svt]);
  if(!binding)throw new Error('当前前排没有可绑定的出卡从者。');
  if(Object.hasOwn(card,'actor')||usesActorGuards(data))card.actor=clone(binding);
 }
 export function retirementInfoAt(data:Json,index:number,_catalog?:Catalog):{slot:number;member:Json|null;replacement:Json|null;initialSlot:number|null;replacementInitialSlot:number|null;valid:boolean;error?:string}{
  const raw=data.actions?.[index],roster=actionRosterAt(data,index),resolved=resolveActionActor(roster,raw),replacement=roster.find((actor,slot)=>slot>=3&&availableActionActor(actor)),error=!isRetire(raw)?'不是退场动作':resolved.issue?.message??(!availableActionActor(resolved.actor)?'退场位置没有从者':!replacement?'没有可递补的未退场候补成员':undefined);
- return {slot:raw?.svt,member:actionMemberAt(data,index,raw),replacement:replacement?.retired?null:replacement?.member??null,initialSlot:resolved.actor?.initialSlot??null,replacementInitialSlot:replacement?.retired?null:replacement?.initialSlot??null,valid:!error,...(error?{error}:{})};
+ return {slot:battleSlotNumber(data,raw?.svt)-1,member:actionMemberAt(data,index,raw),replacement:replacement?.retired?null:replacement?.member??null,initialSlot:resolved.actor?.initialSlot??null,replacementInitialSlot:replacement?.retired?null:replacement?.initialSlot??null,valid:!error,...(error?{error}:{})};
 }
 export const titleOf=(data:Json)=>String(data.team?.name||'未命名方案');
 export const colorOf=(value:any):number => ({arts:1,buster:2,quick:3} as any)[String(value).toLowerCase()]??Number(value);
@@ -279,7 +289,12 @@ export function appendSkillAt(servant:Servant|undefined,index:number):Json|undef
  const list=servant?.appendSkills;
  return list?.find(s=>s.num===index+1)??list?.find((s,i)=>s.num==null&&i===index);
 }
-export function makeCard(svt:number,type:number|'np',roster:any[],catalog:Catalog,used:Json[]=[],explicitIndex?:number):Json {
+export function makeCard(svt:number|'any',type:number|'np',roster:any[],catalog:Catalog,used:Json[]=[],explicitIndex?:number):Json {
+ if(svt==='any'){
+  if(type==='np')return {anyServant:true,isTD:true};
+  if(![1,2,3].includes(type))throw new Error('请选择红卡、蓝卡、绿卡或宝具。');
+  return {anyServant:true,isTD:false,cardType:type};
+ }
  if(!Number.isInteger(svt)||svt<0||svt>=3||!hasServantIdentity(roster[svt]))throw new Error('请先为这个前排位置选择从者。');
  if(type==='np'){if(used.some(c=>c?.svt===svt&&c?.isTD))throw new Error('同一回合不能重复指定同一位从者的宝具。');return {svt,isTD:true,card:-1};}
  const cards=servantFor(catalog,roster[svt]?.svtId,roster[svt])?.cards;
@@ -295,14 +310,31 @@ export function makeCard(svt:number,type:number|'np',roster:any[],catalog:Catalo
 }
 export function move<T>(array:T[],from:number,to:number):T[] {const a=[...array];if(to<0||to>=a.length)return a;const [v]=a.splice(from,1);a.splice(to,0,v);return a;}
 export function actionTitle(entry:Entry,data:Json,catalog:Catalog):string {
- const a=entry.raw;if(a?.type==='attack')return '攻击 · 回合结束';if(isRetire(a))return `${memberLabel(actionMemberAt(data,entry.index,a),catalog)} · 从者退场`;if(isSwap(data,a))return '御主技能 3 · 换人';if(a?.type!=='skill')return `保留动作 · ${a?.type??'未知类型'}`;
- if(a.svt==null){const skills=catalog.mysticCodes.find(m=>m.id===data.team?.mysticCode?.mysticCodeId)?.skills;const skill=skills?.find(s=>s.num===a.skill+1)??skills?.find((s,i)=>s.num==null&&i===a.skill);return `御主 · ${skill?.name??`技能 ${Number(a.skill)+1}`}`;}const member=actionMemberAt(data,entry.index,a),servant=servantFor(catalog,member?.svtId);const name=memberLabel(member,catalog);if(!hasServantIdentity(member))return `前排 ${Number(a.svt)+1} · ${name} · 未指定从者，无法安排技能`;return `前排 ${Number(a.svt)+1} · ${name} · ${skillAt(member,servant,a.skill)?.name??`技能 ${Number(a.skill)+1}`}`;
+ const a=entry.raw;if(a?.type==='attack')return '攻击 · 回合结束';if(isRetire(a))return `${battleMemberLabel(actionMemberAt(data,entry.index,a),catalog)} · 从者退场`;if(isSwap(data,a))return '御主技能 3 · 换人';if(a?.type!=='skill')return `保留动作 · ${a?.type??'未知类型'}`;
+ if(a.svt==null){const skills=catalog.mysticCodes.find(m=>m.id===data.team?.mysticCode?.mysticCodeId)?.skills;const skill=skills?.find(s=>s.num===a.skill+1)??skills?.find((s,i)=>s.num==null&&i===a.skill);return `御主 · ${skill?.name??`技能 ${Number(a.skill)+1}`}`;}const member=actionMemberAt(data,entry.index,a),servant=servantFor(catalog,member?.svtId);const name=battleMemberLabel(member,catalog),slot=battleSlotNumber(data,Number(a.svt));if(!hasServantIdentity(member))return `前排 ${slot} · ${name} · 未指定从者，无法安排技能`;return `前排 ${slot} · ${name} · ${skillAt(member,servant,a.skill)?.name??`技能 ${Number(a.skill)+1}`}`;
 }
 export function remapSlots(data:Json,first:number,second:number) { // Only safe while no order changes or unknown actions exist.
- if((data.actions??[]).some((a:any)=>!['attack','skill'].includes(a?.type)||isSwap(data,a)))throw new Error('存在换人或未知动作，不能可靠重映射角色。请使用保留槽位指向。');
+ const actions=allPlanActions(data);
+ if(actions.some(a=>!['attack','skill'].includes(a?.type)||isSwap(data,a)))throw new Error('存在换人或未知动作，不能可靠重映射角色。请使用保留槽位指向。');
  if(first>=3||second>=3) {if((data.actions??[]).length)throw new Error('前排与候补交换会改变执行资格，不能自动重映射。请逐项检查后保留槽位指向。');}
- const map=(n:any)=>n===first?second:n===second?first:n;
+ const {partySlots:before,laplaceFrontCount}=actionSlotLayout(data),roster=members(data);
+ setMember(data,first,roster[second]);setMember(data,second,roster[first]);
+ const after=actionSlotLayout(data).partySlots;
+ const map=(n:any)=>{
+  const partySlot=before[n];
+  if(partySlot==null)return n;
+  const next=after.indexOf(partySlot===first?second:partySlot===second?first:partySlot);
+  return next<0?n:next;
+ };
  const remapActor=(raw:any)=>{if(validActorBinding(raw?.actor))raw.actor.initialSlot=map(raw.actor.initialSlot);};
- for(const a of data.actions??[]){if(a.type==='skill'){if(a.svt!=null)a.svt=map(a.svt);remapActor(a);if(a.options?.playerTarget!=null)a.options.playerTarget=map(a.options.playerTarget);}else if(a.type==='attack')for(const card of a.attacks??[])if(!isAutoAttackCard(card)){card.svt=map(card.svt);remapActor(card);}}
- const roster=members(data);setMember(data,first,roster[second]);setMember(data,second,roster[first]);
+ for(const a of actions){
+  if(a.type==='skill'){
+   if(a.svt!=null)a.svt=map(a.svt);
+   remapActor(a);
+   const target=a.options?.playerTarget;
+   if(target!=null)a.options.playerTarget=map(laplaceFrontCount!==null&&Number.isInteger(target)&&target>=laplaceFrontCount&&target<=5?0:target);
+  }else if(a.type==='attack'){
+   for(const card of a.attacks??[])if(!isAutoAttackCard(card)&&!isAnyServantAttackCard(card)){card.svt=map(card.svt);remapActor(card);}
+  }
+ }
 }

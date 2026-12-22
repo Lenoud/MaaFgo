@@ -26,6 +26,14 @@ python tools/build_battle_editor_catalog.py --refresh
 
 技能 `target` 是从 Atlas 函数目标类别保守计算的 `ally`（需要我方单体目标）、`none`（已知自动或无需我方目标）、`unknown`（选择分支、候补目标等不确定情形），不根据技能名称猜测。`skills` 每个技能槽展示最新强化版本供参考；导入有 `skillIds` / `tdId` 时应从 `skillVariants` / `npVariants` 按 ID 匹配，不能把默认展示当作玩家实际灵基与强化状态。
 
+战斗知识与编辑器共用 `catalog.json`。`skillVariants[].interaction` 保存技能交互及可核实的选项，`combatOnly` 保存当前未列入编辑器选择器的 Atlas 从者记录。首批从者的技能、宝具和职阶被动带 `effects`，`knowledge_coverage.json` 按 Atlas 函数及 Buff 类型统计未解析项。`knowledgeVersion` 保存输入导出和引用技能的哈希。
+
+使用已有 Nice 导出可离线重编译。默认读取与编辑器相同的缓存目录，可用 `--jp-nice`、`--cn-nice` 指向已有导出，并重复传入 `--linked-skill` 读取缓存的 NiceSkill 引用。缺少引用的效果会保留原文与 `unparsed` 标记。
+
+```powershell
+.venv\Scripts\python.exe tools/build_battle_editor_catalog.py --knowledge-only
+```
+
 默认 `np` 优先从包含非空实际函数记录的 Nice 宝具中选择，再按 `priority/id` 排序；所有候选都没有函数时沿旧规则回退。`npVariants` 完整保留，明确指定的 `tdId` 仍优先准确匹配。仅离线修正默认项可运行 `python tools/build_battle_editor_catalog.py --np-defaults-only`，只读取 JP/CN Nice 缓存并更新 `catalog.json` 的默认字段，不改版本、variants、媒体和来源文件；无变化不重写。当前服务进程的内存目录需由维护者安排重启后重新读取，单独刷新网页不会清空服务缓存。
 
 玛修始终只有 `svtId=800100` 一个从者身份。该记录的 `forms` 单独提供初期三星、第一部四星、奥特瑙斯初期／黑枪强化／修复后、帕拉丁五星六组配置，默认组为 `normal`。每组绑定真实的星级、COST、三个技能 ID 与宝具 ID；帕拉丁为五星、COST 16，其余组 COST 0。形态选择写入 Chaldea 已有的 `limitCount`、`skillIds`、`tdId`，不生成新的从者 ID；导入记录的明确 ID 继续原样保留。历史奥特瑙斯共享同一灵衣编号，依靠明确的技能及宝具 ID 区分强化阶段；只有修复后组作为缺省技能资料。
@@ -53,8 +61,10 @@ python tools/build_battle_editor_catalog.py --refresh
 
 ```powershell
 python tools/build_battle_editor_missing_portraits.py --source-root <原始图片缓存目录> --source-kind atlas-cache --servant-ids 205600 405900 506000 705300 705400 2301200 2801300
-python tools/build_battle_editor_missing_portraits.py --source-root <FGO整包目录> --source-kind fgo-dump --servant-ids 1700100 9935530
+python tools/build_battle_editor_missing_portraits.py --source-root <FGO整包目录> --source-kind fgo-dump --servant-ids 9935530
 python -m unittest tests.test_battle_editor_missing_portraits tests.test_battle_editor_ui_assets tests.test_battle_editor_mash_portraits
 ```
+
+冠位术所罗门（`1700100`）已从编队候选中移除。保留已有卡图，增量补图时请勿将该 ID 传入 `--servant-ids`，否则工具会拒绝整批请求。
 
 2026-11-09 补齐莉莉丝（骑）、红阎魔（狂）、Kingprotea（月）、比肖内（术）、小野小町（弓）、哈贝特洛特（伪）、代达罗斯（狂）七位从者，并补充两条所罗门敌方资料明确声明的灵基 0 单卡。统一沿用 358×507、不透明 RGB、LANCZOS、WebP Q90/method6；源图哈希、URL、裁区和编码配方记录于 UI manifest。无图鉴编号且被实际目录排除的 `1002100` 不补图。提交 `ui/manifest.json` 和新增 `ui/media/formation_*.webp`；原始下载缓存不随包发布，无需新增玩家运行依赖。后续若全量重建 UI，须重新应用增量卡图及玛修形态卡图，避免丢失已有映射。

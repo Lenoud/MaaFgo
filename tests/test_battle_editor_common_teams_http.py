@@ -30,7 +30,7 @@ class CommonTeamsHTTPTests(unittest.TestCase):
         self.thread.join(5)
         self.server.server_close()
 
-    def request(self, path, *, token=True, origin=None, project=None, method="GET", body=None):
+    def request(self, path, *, token=True, origin=None, project=None, method="GET", body=None, extra_headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
         headers = {"Content-Type": "application/json"}
         if token:
@@ -39,6 +39,7 @@ class CommonTeamsHTTPTests(unittest.TestCase):
             headers["Origin"] = origin
         if project:
             headers["X-Editor-Project"] = project
+        headers.update(extra_headers or {})
         conn.request(method, path, None if body is None else json.dumps(body), headers)
         response = conn.getresponse()
         result = response.status, json.loads(response.read())
@@ -64,6 +65,57 @@ class CommonTeamsHTTPTests(unittest.TestCase):
                 with self.subTest(options=options):
                     self.assertIn(self.request(path, **options)[0], (403, 409))
             search.assert_not_called()
+
+    def test_activity_routes_require_editor_auth_and_forward_selection(self):
+        activity_id = "80627"
+        catalog = {"events": [{"id": activity_id, "name": "万圣节活动"}]}
+        quests = {"eventId": activity_id, "quests": [{"id": "94161108", "name": "示例 Free 本", "level": "90++"}]}
+        page = {"eventId": activity_id, "questId": "94161108", "teams": []}
+        catalog_path = "/api/common-teams/events"
+        quests_path = f"/api/common-teams/event-quests?eventId={activity_id}"
+        teams_path = f"/api/common-teams?eventId={activity_id}&quest=94161108&sort=created&offset=12"
+        with patch("agent.battle_editor.common_teams.common_team_event_catalog", return_value=catalog) as fetch_events, \
+             patch("agent.battle_editor.common_teams.common_team_event_quests", return_value=quests) as fetch_quests, \
+             patch("agent.battle_editor.common_teams.search_common_teams", return_value=page) as fetch_teams:
+            for path in (catalog_path, quests_path, teams_path):
+                with self.subTest(path=path):
+                    self.assertEqual(self.request(path, token=False)[0], 403)
+                    self.assertEqual(self.request(path, origin="https://untrusted.invalid")[0], 403)
+                    self.assertEqual(self.request(path, project="f" * 64)[0], 409)
+                    self.assertEqual(self.request(path, extra_headers={"Host": "untrusted.invalid"})[0], 403)
+                    self.assertEqual(self.request(path, extra_headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+                    self.assertEqual(self.request(path, extra_headers={"X-Editor-Token": "é"})[0], 403)
+            self.assertEqual(self.request(quests_path + "&eventId=100")[0], 400)
+            self.assertEqual(self.request(quests_path + "&url=https://untrusted.invalid")[0], 400)
+            fetch_events.assert_not_called()
+            fetch_quests.assert_not_called()
+            fetch_teams.assert_not_called()
+            self.assertEqual(self.request(catalog_path), (200, catalog))
+            self.assertEqual(self.request(quests_path), (200, quests))
+            self.assertEqual(self.request(teams_path), (200, page))
+            # 不带区服的旧页面仍按日服全部活动查询。
+            fetch_events.assert_called_once_with("JP", "all")
+            fetch_quests.assert_called_once_with(activity_id, "JP")
+            fetch_teams.assert_called_once_with("94161108", event_id=activity_id, region="JP", sort="created", offset=12)
+
+    def test_activity_routes_forward_region_and_scope(self):
+        with patch("agent.battle_editor.common_teams.common_team_event_catalog", return_value={"events": []}) as fetch_events,              patch("agent.battle_editor.common_teams.common_team_event_quests", return_value={"quests": []}) as fetch_quests,              patch("agent.battle_editor.common_teams.search_common_teams", return_value={"teams": []}) as fetch_teams:
+            for path in ("/api/common-teams/events?region=CN&scope=active&url=x",
+                         "/api/common-teams/events?region=CN&region=JP",
+                         "/api/common-teams/event-quests?region=CN",
+                         "/api/common-teams/event-quests?eventId=1&region=CN&scope=all",
+                         "/api/common-teams?quest=archer-vii&region=CN"):
+                with self.subTest(path=path):
+                    self.assertEqual(self.request(path)[0], 400)
+            fetch_events.assert_not_called()
+            fetch_quests.assert_not_called()
+            fetch_teams.assert_not_called()
+            self.assertEqual(self.request("/api/common-teams/events?region=CN&scope=active")[0], 200)
+            self.assertEqual(self.request("/api/common-teams/event-quests?eventId=80586&region=CN")[0], 200)
+            self.assertEqual(self.request("/api/common-teams?eventId=80586&region=CN&quest=94160001")[0], 200)
+            fetch_events.assert_called_once_with("CN", "active")
+            fetch_quests.assert_called_once_with("80586", "CN")
+            fetch_teams.assert_called_once_with("94160001", event_id="80586", region="CN", sort="upvotes", offset=0)
 
     def test_ambiguous_or_excess_query_rejected_before_upstream(self):
         queries = ("quest=a&quest=b", "quest=a&url=https://untrusted.invalid", "quest=a&offset=-1",

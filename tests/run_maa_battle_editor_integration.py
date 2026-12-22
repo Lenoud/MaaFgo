@@ -51,6 +51,7 @@ def main():
         shutil.copytree(ROOT / "agent/battle_editor", root / "agent/battle_editor",
                         ignore=shutil.ignore_patterns("data", "__pycache__"))
         shutil.copy2(ROOT / "agent/support_ce.py", root / "agent/support_ce.py")
+        shutil.copy2(ROOT / "agent/inventory_lock.py", root / "agent/inventory_lock.py")
         (root / "agent/chaldea").mkdir()
         shutil.copy2(ROOT / "agent/chaldea/servant_aliases.py", root / "agent/chaldea")
         # The offline editor shares the native strategy contract and reads the
@@ -59,6 +60,10 @@ def main():
         (root / "agent/battle/core").mkdir(parents=True)
         shutil.copy2(ROOT / "agent/battle/core/special_skills.py", root / "agent/battle/core")
         shutil.copy2(ROOT / "agent/battle/core/advanced_strategy.py", root / "agent/battle/core")
+        (root / "agent/battle/data").mkdir()
+        shutil.copy2(ROOT / "agent/battle/data/chaldea_roster.py", root / "agent/battle/data")
+        shutil.copy2(ROOT / "agent/battle/data/extra_turns.py", root / "agent/battle/data")
+        shutil.copy2(ROOT / "agent/battle/data/support_forms.py", root / "agent/battle/data")
         (root / "web/battle-editor").mkdir(parents=True)
         (root / "web/battle-editor/index.html").write_text("<!doctype html><title>Integration</title>")
         bundle = root / "resource"

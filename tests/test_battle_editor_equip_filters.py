@@ -115,6 +115,23 @@ class EquipFilterCompilerTests(unittest.TestCase):
         records = [row for row in result["effects"] if "bond" in row["tags"]]
         self.assertEqual([(row["value"], row["conditional"]) for row in records], [(1, False), (3, True)])
         self.assertIn("作为助战", records[1]["condition"])
+        self.assertEqual(records[1]["bondScope"], "助战时")
+
+    def test_bond_target_uses_curated_traits_and_independent_atlas_rates(self):
+        def bonus(rate):
+            return function("servantFriendshipUp", svals=[{"RateCount": rate}],
+                            script={"overwriteTvals": [[{"name": "alignmentLawful"}, {"name": "alignmentGood"}]]})
+
+        data = equip(skill(1, [bonus(40)]), skill(2, [bonus(200)], limit=4, status=99))
+        curated = [{"id": "9400340", "bond": {"target": "lawful_good", "bonus": 20}}]
+        facts = builder.compile_index(curated, [data])["equips"]["9400340"]
+        for basis, rate in (("base", 4), ("mlb", 20)):
+            effect, = facts[basis]["effects"]
+            self.assertTrue(effect["conditional"])
+            self.assertEqual((effect["bondScope"], effect["value"]), ("秩序且善", rate))
+            self.assertEqual(effect["displayCondition"], "仅限秩序且善")
+            self.assertIn("overwriteTvals", effect["condition"])
+        self.assertNotIn("bondScope", builder.compile_equip(data)["base"]["effects"][0])
 
     def test_star_amounts_are_plain_integers_and_unknowns_are_not_zero(self):
         result = builder.compile_equip(equip(skill(1, [function("addState", 8, "regainStar"), function("gainStar", 20)])))["base"]
@@ -171,14 +188,51 @@ class EquipFilterCompilerTests(unittest.TestCase):
             # The recorded source hash must survive Git's LF normalization on CI.
             self.assertNotIn(b"\r\n", target.read_bytes())
 
+    def test_csv_builder_preserves_optional_dlc_storage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source, target = folder / "equips.csv", folder / "equips.json"
+            columns = ["equipId", "collectionNo", "name_cn", "name_jp", "rarity", "important", "非高价值礼装", "入手分类(日文)", "resource"]
+            with source.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=columns)
+                writer.writeheader()
+                for identity, storage in (("9408540", "dlc"), ("9400180", "")):
+                    writer.writerow(dict(zip(columns, [identity, "1", "test", "test", "5", "0", "0", "マナプリズム交換", storage])))
+            list_builder.build(source, target)
+            rows = json.loads(target.read_text(encoding="utf-8"))["equips"]
+            self.assertEqual(rows[0]["resource"], "dlc")
+            self.assertNotIn("resource", rows[1])
+
 
 class BundledEquipFilterTests(unittest.TestCase):
+    def test_grand_rewards_are_dlc_without_expanding_important_equips(self):
+        ids = {9408540, 9408600, 9408650, 9408700, 9408710, 9408840, 9408920, 9408970, 9408980}
+        runtime = json.loads((ROOT / "agent/custom/equip_list.json").read_text(encoding="utf-8"))["equips"]
+        selected = {int(row["id"]): row for row in runtime if int(row["id"]) in ids}
+        self.assertEqual(set(selected), ids)
+        costs = json.loads((ROOT / "agent/custom/bond_completion_costs.json").read_text(encoding="utf-8"))["equips"]
+        index = read_equip_filters(ROOT)["equips"]
+        for eid, row in selected.items():
+            self.assertEqual((row["resource"], row["important"], costs[str(eid)]), ("dlc", 0, 12))
+            self.assertEqual(row["reward_source"], "冠位認定戦")
+            for state in ("base", "mlb"):
+                effects = index[str(eid)][state]["effects"]
+                self.assertTrue(any("masterExp" in effect["tags"] and effect["value"] == 20
+                                    and effect["conditional"] for effect in effects))
+
     def test_complete_curated_scope_sources_hash_and_known_real_effects(self):
         index = read_equip_filters(ROOT)
         curated_path = ROOT / "agent/custom/equip_list.json"
         curated = json.loads(curated_path.read_text(encoding="utf-8"))["equips"]
         self.assertEqual(set(index["equips"]), {row["id"] for row in curated})
-        self.assertEqual(len(index["equips"]), 1166)
+        self.assertEqual(len(index["equips"]), 1182)
+        self.assertTrue({"9312700", "9312710"}.isdisjoint(index["equips"]))
+        for eid, owner in (("9312720", 306500), ("9312730", 506100)):
+            bond_ce = index["equips"][eid]
+            self.assertEqual((bond_ce["kind"], bond_ce["bondOwner"]), ("bond", owner))
+            self.assertNotIn("bond", bond_ce["base"]["tags"])
+        snow = index["equips"]["9409830"]
+        self.assertEqual((snow["base"]["initialNp"], snow["mlb"]["initialNp"]), (30, 50))
         self.assertEqual(
             index["version"]["curatedSha256"], hashlib.sha256(curated_path.read_bytes()).hexdigest(),
             "礼装清单已变更，筛选索引仍记录旧的来源。请运行 "
@@ -199,6 +253,14 @@ class BundledEquipFilterTests(unittest.TestCase):
         castle = index["equips"]["9300070"]
         self.assertEqual((castle["kind"], castle["bondOwner"]), ("bond", 700100))
         self.assertNotIn("bond", castle["base"]["tags"])
+        berserker_bond = index["equips"]["9409790"]
+        self.assertEqual(berserker_bond["source"], "shop")
+        for state, value in (("base", 4), ("mlb", 20)):
+            effect, = berserker_bond[state]["effects"]
+            self.assertEqual((effect["tags"], effect["value"]), (["bond"], value))
+            self.assertTrue(effect["conditional"])
+            self.assertIn("classBerserker", effect["condition"])
+            self.assertEqual(effect["bondScope"], "狂阶")
         self.assertNotIn("heal", index["equips"]["9400480"]["base"]["tags"])
         self.assertIn("guts", index["equips"]["9400410"]["base"]["tags"])
 

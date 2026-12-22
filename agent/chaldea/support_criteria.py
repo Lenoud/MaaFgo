@@ -2,8 +2,17 @@
 
 from .game_data import get_equip_name
 
+try:  # The action and editor can import from different package roots.
+    from ..battle.data.support_forms import OLGA_ID, support_form_for
+    from ..battle.data.chaldea_roster import (
+        SUPPORT_STAR_MAP_FIELDS, SUPPORT_TYPES, is_empty_member, is_star_map_level, support_class_filter,
+    )
+except ImportError:
+    from battle.data.support_forms import OLGA_ID, support_form_for
+    from battle.data.chaldea_roster import (
+        SUPPORT_STAR_MAP_FIELDS, SUPPORT_TYPES, is_empty_member, is_star_map_level, support_class_filter,
+    )
 
-_SUPPORT_TYPES = {"friend", "fixed", "npc"}
 _FULLWIDTH_ALNUM = str.maketrans({
     codepoint: codepoint - 0xFEE0
     for start, end in ((0xFF10, 0xFF19), (0xFF21, 0xFF3A), (0xFF41, 0xFF5A))
@@ -80,7 +89,7 @@ def _equip(item, source_slot, resolve_name, target_slot=None):
         "source_slot": source_slot,
         "id": equip_id,
         "name": f"{normalized_name}.png",
-        "status": "满破" if limit_break is True else "非满破" if limit_break is False else "任意",
+        "status": "满破" if limit_break is True else "任意",
     }
 
 
@@ -132,12 +141,13 @@ def build_support_criteria(share_data, servant_map, resolve_name=get_equip_name)
     front, backup = team.get("onFieldSvts"), team.get("backupSvts")
     if not isinstance(front, list) or not isinstance(backup, list):
         raise ValueError("Chaldea 数据缺少有效的六槽队伍")
-    members = (front[:3] + backup[:3])
-    supports = [item for item in members if isinstance(item, dict)
-                and str(item.get("supportType") or "").lower() in _SUPPORT_TYPES]
+    members = [item for item in front[:3] + backup[:3]
+               if isinstance(item, dict) and not is_empty_member(item)]
+    supports = [item for item in members
+                if str(item.get("supportType") or "").lower() in SUPPORT_TYPES]
     if not supports:
         raise ValueError(
-            "导入的队伍没有标记助战，无法确定要借用哪位从者。"
+            "导入的队伍没有标记助战的从者，无法确定要借用哪位从者。"
             "请在 Chaldea 或编队编辑器中，将准备借用的一位从者标记为助战，重新导出并导入；"
             "也可将助战方式改为“自定义助战”，在 MAA 中设置要借用的从者。"
         )
@@ -147,8 +157,6 @@ def build_support_criteria(share_data, servant_map, resolve_name=get_equip_name)
             "请在 Chaldea 或编队编辑器中，只保留一位从者的助战标记，重新导出并导入。"
         )
     for member in members:
-        if not isinstance(member, dict):
-            continue
         for slot in range(1, 4):
             stored = member.get(f"equip{slot}")
             extra = stored.get("candidates") if isinstance(stored, dict) else None
@@ -158,12 +166,19 @@ def build_support_criteria(share_data, servant_map, resolve_name=get_equip_name)
                 raise ValueError(f"第{slot}格礼装 candidates 必须是最多两项的数组")
             if not extra:
                 continue
-            if str(member.get("supportType") or "").lower() not in _SUPPORT_TYPES:
+            if str(member.get("supportType") or "").lower() not in SUPPORT_TYPES:
                 raise ValueError("多候选礼装仅支持助战位置，自有从者不能忽略候选执行")
             allowed = (1, 3) if member.get("grandSvt") is True else (1,)
             if slot not in allowed:
                 raise ValueError("候选礼装只支持普通助战主礼装及冠位助战的普通、追加礼装槽；羁绊礼装使用效果筛选")
     support = supports[0]
+    for key, label in SUPPORT_STAR_MAP_FIELDS.items():
+        value = support.get(key)
+        if value is not None and not is_star_map_level(value):
+            raise ValueError(
+                f"队伍方案中助战的“{label}”无效，无法按分值筛选。"
+                f"请在编队与战斗编辑器中将“{label}”留空或填入最多四位数字，保存方案后重试。"
+            )
     raw_id = support.get("svtId")
     any_servant = (str(support.get("supportType") or "").lower() == "friend"
                    and (raw_id is None or type(raw_id) is int and raw_id == 0))
@@ -209,7 +224,9 @@ def build_support_criteria(share_data, servant_map, resolve_name=get_equip_name)
         "support_type": "grand" if grand else "normal",
         "servant_id": "" if any_servant else str(servant["id"]),
         "class_name": class_name,
+        "class_all": "def" if any_servant else support_class_filter(support),
         "images": [] if any_servant else servant["images"],
+        **({"support_form": support_form_for(support)} if not any_servant and servant_id == OLGA_ID else {}),
         # Keep the existing first-choice view for legacy callers; the executor
         # consumes ce_groups so alternatives never become cross-cell ANDs.
         "ce_specs": [group["candidates"][0] for group in groups],
@@ -218,5 +235,7 @@ def build_support_criteria(share_data, servant_map, resolve_name=get_equip_name)
         "passive": [0] * 5 if any_servant else _levels(support.get("appendLvs"), 5, "追加技能"),
         "np_level": 0 if any_servant else _level(support.get("tdLv"), "宝具等级", 5),
         "level": 0 if any_servant else _level(support.get("lv"), "从者等级", 130),
+        "star_map_level": support.get("starMapLevel"),
+        "grand_star_map_level": support.get("grandStarMapLevel"),
         "ce_bond": ce_bond,
     }

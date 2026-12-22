@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -27,9 +29,20 @@ class ValidationTests(unittest.TestCase):
         self.assertFalse(list(self.validator.iter_errors({"option": {"test": select}})))
         select["scan_filter"] = 42
         self.assertTrue(list(self.validator.iter_errors({"option": {"test": select}})))
+        field = {"name": "api_key", "password": True, "default": ""}
+        option = {"type": "input", "inputs": [field]}
+        self.assertFalse(list(self.validator.iter_errors({"option": {"test": option}})))
+        field["password"] = "true"
+        self.assertTrue(list(self.validator.iter_errors({"option": {"test": option}})))
+        source = {"type": "openai_models", "base_url": "endpoint", "api_key": "password option"}
+        option["inputs"] = [{"name": "model", "model_source": source}]
+        self.assertFalse(list(self.validator.iter_errors({"option": {"test": option}})))
+        for invalid in ({"type": "unknown"}, {"api_key": ""}, {"url": "undeclared"}):
+            option["inputs"][0]["model_source"] = source | invalid
+            self.assertTrue(list(self.validator.iter_errors({"option": {"test": option}})))
 
     def test_missing_import_cycle_and_entry_are_rejected(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()) as errors:
             root = Path(temp)
             interface = root / "interface.json"
             interface.write_text(json.dumps({"import": ["missing.json"]}), encoding="utf-8")
@@ -43,6 +56,9 @@ class ValidationTests(unittest.TestCase):
             self.assertFalse(validate_interface_references(interface))
             (root / "invalid.json").write_text('{"import":"not-a-list"}', encoding="utf-8")
             self.assertFalse(validate_interface_references(interface))
+            for diagnostic in ("Missing import:", "Import cycle:", "Missing task entry: missing",
+                               "Interface import must be an object:", "Import must be a list of paths:"):
+                self.assertIn(diagnostic, errors.getvalue())
 
     def test_shipped_interface_task_entries_exist(self):
         self.assertTrue(validate_interface_references(ROOT / "assets/interface.json"))
@@ -53,7 +69,9 @@ class ValidationTests(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             (root / "interface.json").write_text('{"import":["local.json"]}', encoding="utf-8")
             (root / "local.json").write_text('{}', encoding="utf-8")
-            self.assertFalse(validate_interface_references(root / "interface.json", True))
+            with redirect_stdout(io.StringIO()) as errors:
+                self.assertFalse(validate_interface_references(root / "interface.json", True))
+            self.assertIn("Untracked import:", errors.getvalue())
             subprocess.run(["git", "add", "local.json"], cwd=root, check=True)
             self.assertTrue(validate_interface_references(root / "interface.json", True))
 

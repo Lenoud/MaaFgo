@@ -2,7 +2,7 @@
   "interface_version": 2,
   "name": "MaaFgo",
   "description": "FGO自动战斗工具，要求游戏画面为横屏16:9，推荐分辨率1280 × 720",
-  "contact": "QQ群: 1102496882",
+  "contact": "QQ群: 1102496882\n[GitHub 仓库](https://github.com/xlxyvergil/MaaFgo)",
   "license": "AGPL-3.0",
   "welcome": "Announcement.md",
   "github": "https://github.com/xlxyvergil/MaaFgo",
@@ -23,7 +23,7 @@
   "resource": [
     {
       "name": "B服(小米/应用宝服)",
-      "label": "B服(小米/应用宝/享游服)",
+      "label": "国服（登录选渠道）",
       "path": [
         "resource/base",
         "resource/cn"
@@ -67,10 +67,30 @@
   ],
   "task": [],
   "option": {},
+  "global_option": [
+    "大模型-接口地址",
+    "大模型-API 密钥",
+    "大模型-模型",
+    "大模型-组队思考强度"
+  ],
+  "setting": [
+    {
+      "name": "AI 组队",
+      "option": [
+        "大模型-接口地址",
+        "大模型-API 密钥",
+        "大模型-模型",
+        "大模型-组队思考强度"
+      ]
+    }
+  ],
   "import": [
     "options/资源包类型.json",
     "tasks/preset/default.json",
     "tasks/登录.json",
+    "tasks/返回主界面.json",
+    "tasks/地图导航.json",
+    "options/地图导航.json",
     "tasks/启动bbc.json",
     "tasks/关闭bbc.json",
     "tasks/种树.json",
@@ -82,12 +102,18 @@
     "tasks/直接战斗.json",
     "tasks/自动推主线.json",
     "options/自动推主线.json",
+    "tasks/自动主线物语.json",
+    "options/自动主线物语.json",
     "tasks/自动幕间副本.json",
     "options/自动幕间副本.json",
+    "tasks/挑战强化本.json",
+    "options/挑战强化本.json",
     "tasks/自动清free本.json",
     "options/自动清free本.json",
     "tasks/通用大活动.json",
     "tasks/通用小活动.json",
+    "tasks/终章.json",
+    "options/终章.json",
     "tasks/每日1石.json",
     "tasks/每日免费友情.json",
     "tasks/常驻每日1抽.json",
@@ -182,6 +208,7 @@
     "options/迦勒底之门-副本类型.json",
     "options/吃苹果.json",
     "options/包名填写.json",
+    "options/活动处于主界面第几个.json",
     "options/通用大活动-副本类型.json",
     "options/通用小活动-副本类型.json",
     "options/从者技能强化.json",
@@ -197,10 +224,17 @@
     "options/编队与战斗编辑器.json",
     "options/BBC配置转Chaldea本地队伍.json",
     "options/原生自动战斗次数.json",
+    "options/原生自动战斗处理编队限制.json",
     "options/原生自动战斗跳过剧情.json",
     "options/原生自动战斗助战方式.json",
+    "options/原生自动战斗星图等级.json",
     "options/原生自动战斗是否使用茶壶.json",
     "options/原生自动战斗高级策略.json",
+    "options/AI组队.json",
+    "options/原生自动战斗主输出从者.json",
+    "options/原生自动战斗开局等牌目标从者.json",
+    "options/满羁绊自动喂梦火.json",
+    "options/满羁绊自动换人.json",
     "options/原生自动战斗羁绊满停止.json",
     "options/Chaldea导入手动输入.json",
     "options/Chaldea羁绊补齐.json",

@@ -1,12 +1,14 @@
 """Composed card contracts use real registered assets, without a device/editor."""
+from dataclasses import replace
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -14,11 +16,17 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'agent'), str(ROOT / 'agent/custom')]
 from battle.card_composer import CommandCardComposer
-from battle.core.enums import CardColor
-from battle.perception.composed_card import ComposedCardRecognizer
+from battle.core.decider import RuleDecider
+from battle.core.enums import CardColor, PrimitiveKind
+from battle.core.models import (BattlePlan, CardPick, Confidence, FaceCardFallback, FormationSlot,
+                                InitialFormation, PlannedCard, TurnPlan)
+from battle.core.policy import CardPolicy, NativeCardStrategy, StrategyProfile
+from battle.perception import perception
+from battle.perception.composed_card import ComposedCardDetection, ComposedCardRecognizer
+from battle.runtime.runtime import AutoBattleRuntime, _face_card_diagnostic
 
 ROSTER = ('504500', '105900', '505400')
-ASSET_SERVANTS = (*ROSTER, '800100', '202200')
+ASSET_SERVANTS = (*ROSTER, '800100', '202200', '501900', '505300', '504400', '500200', '501500')
 
 
 def canvas():
@@ -40,6 +48,199 @@ def place(image, card, slot, kind='face', *, overlays=False):
         pixels[234:] = (220, 20, 100)
         if kind == 'np':
             pixels[82:138] = (0, 0, 0)  # sealed card's crossing status banner
+
+
+class FaceCardFallbackTests(unittest.TestCase):
+    def test_rejected_candidate_is_logged_without_assigning_its_owner_to_ocr(self):
+        template = 'CN/702000/v3/face/quick/face:row0'
+        faces = (
+            ComposedCardDetection(1, 1, '504500', CardColor.ARTS, .94, .21, visual_present=True),
+            ComposedCardDetection(2, score=.87329, margin=.06998, template=template,
+                                  reason='card_margin_insufficient'),
+        )
+        recognizer = SimpleNamespace(detect_all=lambda *_: (faces, ()))
+
+        def recognize(node, image):
+            return SimpleNamespace(hit=node in ('战斗_选卡场景', '战斗_卡2'),
+                                   best_result=SimpleNamespace(text='力击', score=.97))
+
+        with patch.object(perception.mfaalog, 'diagnostic') as log:
+            state = perception.build(SimpleNamespace(run_recognition=recognize), object(),
+                                     composed_recognizer=recognizer, enemy_slots=())
+
+        log.assert_called_once()
+        for field in ('slot=2', 'score=0.87329', 'margin=0.06998', f'template={template}',
+                      'reason=card_margin_insufficient', 'ocr_color=B', 'ocr_confidence=0.97'):
+            self.assertIn(field, log.call_args.args[0])
+        card = state.cards[1]
+        self.assertEqual((card.color, card.confidence), (CardColor.BUSTER, Confidence(.97, 'ocr')))
+        self.assertEqual(card.fallback_match, FaceCardFallback(.87329, .06998, template,
+                                                              'card_margin_insufficient'))
+        self.assertEqual(card.owner_confidence, Confidence(0.0))
+        self.assertIsNone(card.owner_slot)
+        self.assertIsNone(card.owner_servant_id)
+        self.assertIn('card[2].owner_slot', state.unknown_fields)
+        self.assertEqual(card, replace(card, fallback_match=None))
+        summary = _face_card_diagnostic(card)
+        self.assertIn('归属未确认,候选分0.873,分差0.070', summary)
+        self.assertIn('原因=card_margin_insufficient,卡色来源=ocr', summary)
+        self.assertNotIn('归属0.000', summary)
+        self.assertIsNone(state.cards[0].fallback_match)
+        self.assertIn('归属0.940,分差0.210', _face_card_diagnostic(state.cards[0]))
+
+    def test_missing_template_and_real_zero_score_are_distinct_when_ocr_fails(self):
+        faces = (
+            ComposedCardDetection(1, reason='candidate_assets_incomplete'),
+            ComposedCardDetection(2, score=0., margin=0., template='JP/100100/v1/face/arts/face:row0',
+                                  reason='card_not_present'),
+        )
+        recognizer = SimpleNamespace(detect_all=lambda *_: (faces, ()))
+        ctx = SimpleNamespace(run_recognition=lambda node, _: SimpleNamespace(hit=node == '战斗_选卡场景'))
+        with patch.object(perception.mfaalog, 'diagnostic') as log:
+            state = perception.build(ctx, object(), composed_recognizer=recognizer, enemy_slots=())
+        missing, zero = state.cards[:2]
+        self.assertIsNone(missing.fallback_match.score)
+        self.assertIsNone(missing.fallback_match.margin)
+        self.assertIn('无候选模板,原因=candidate_assets_incomplete', _face_card_diagnostic(missing))
+        self.assertNotIn('0.000', _face_card_diagnostic(missing))
+        self.assertEqual(zero.color, CardColor.UNKNOWN)
+        self.assertEqual(zero.fallback_match.score, 0.)
+        self.assertIn('候选分0.000,分差0.000', _face_card_diagnostic(zero))
+        self.assertEqual(log.call_count, 2)
+        self.assertIn('ocr_color=unknown', log.call_args.args[0])
+        self.assertIsNone(state.cards[2].fallback_match)
+        self.assertIn('无匹配记录', _face_card_diagnostic(state.cards[2]))
+
+        # A later independent decision must not be labelled with the rejected match.
+        resolved = replace(zero, owner_slot=1, owner_confidence=Confidence(.95, 'vision'))
+        self.assertIn('归属0.950', _face_card_diagnostic(resolved))
+        self.assertNotIn('候选分', _face_card_diagnostic(resolved))
+
+    def test_ocr_exception_keeps_original_diagnostic_and_propagates(self):
+        match = FaceCardFallback(.814197, .210349, 'CN/704700/v3/face/quick/face:row0', 'card_not_present')
+        with patch.object(perception, '_detect_card', side_effect=RuntimeError('OCR failed')) as detect, \
+                patch.object(perception.mfaalog, 'diagnostic') as log:
+            with self.assertRaisesRegex(RuntimeError, 'OCR failed'):
+                perception._detect_fallback_color(None, None, 2, match)
+        detect.assert_called_once()
+        log.assert_called_once()
+        self.assertIn('score=0.814197 margin=0.210349', log.call_args.args[0])
+        self.assertIn('ocr_error=RuntimeError', log.call_args.args[0])
+
+
+class DuplicateSupportTests(unittest.TestCase):
+    roster = ('2800900', '4000100', '4000100', '500800', '300700', '700500')
+
+    def runtime(self, flags=(False, True, False), battle=1):
+        slots = tuple(FormationSlot(i, 'identified', sid, is_support=flag)
+                      for i, (sid, flag) in enumerate(zip(self.roster, (*flags, False, False, False)), 1))
+        initial = InitialFormation(slots, 1, 'test', 1, 'test', 1, calibration_id='verified')
+        blue = PlannedCard(PrimitiveKind.SELECT_CARD, 2, CardColor.ARTS)
+        np1 = PlannedCard(PrimitiveKind.SELECT_NP, 1)
+        plan = BattlePlan((TurnPlan(card_sequence=(blue, np1, blue)),))
+        ctx = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+        return AutoBattleRuntime(ctx, Mock(), RuleDecider(plan=plan), StrategyProfile(),
+                                 initial_formation=initial, formation_battle=battle)
+
+    def test_support_follows_verified_member_only(self):
+        rt = self.runtime()
+        self.assertEqual(rt._duplicate_support_slot(), 2)
+        rt._member_order[1:3] = [2, 1]
+        self.assertEqual(rt._duplicate_support_slot(), 3)
+        rt._retired_instances.add(1)
+        self.assertIsNone(rt._duplicate_support_slot())
+        rt = self.runtime()
+        rt._member_order[1], rt._member_order[3] = 3, 1
+        self.assertIsNone(rt._duplicate_support_slot())
+        self.assertIsNone(self.runtime(battle=2)._duplicate_support_slot())
+        for flags in ((False, True, True), (True, False, False), (False, None, True)):
+            self.assertIsNone(self.runtime(flags)._duplicate_support_slot())
+
+    def test_two_olgas_use_the_same_frame_for_badges_and_planned_blue_np_blue(self):
+        for region, colors, slots, marked in (
+            ('CN', 'BABQA', (2, 5), (1, 2, 3, 4, 5)),
+            ('CN', 'ABBAQ', (1, 4), (1, 4)),
+            ('JP', 'ABBAQ', (1, 4), (1, 4)),
+        ):
+            with self.subTest(region=region):
+                rt = self.runtime()
+                rec = ComposedCardRecognizer(region=region)
+                image = canvas()
+                # Independent battle crops with buff icons covering the left end of the badge.
+                fixture = ROOT / f'tests/fixtures/battle_frontline/{region.lower()}_command_support_buff.png'
+                badge = cv2.imdecode(np.fromfile(fixture, np.uint8), cv2.IMREAD_COLOR)
+                for i, color in enumerate(colors, 1):
+                    place(image, rec.composer.compose('4000100', CardColor(color).name.lower(), region=region), i)
+                    if i in marked:
+                        x = (i - 1) * 256 + 141
+                        image[417:443, x:x + 90] = badge
+                place(image, rec.composer.compose('2800900', 'arts', card_type='np', region=region,
+                                                  np_name_file='card_servant_np.png'), 1, 'np')
+                rt.controller.post_screencap.return_value.wait.return_value.get.return_value = image
+
+                def recognize(node, frame, *args):
+                    self.assertIs(frame, image)
+                    return SimpleNamespace(hit=node == '战斗_选卡场景', best_result=SimpleNamespace(score=.99))
+
+                rt.ctx.run_recognition = recognize
+                with patch.object(ComposedCardRecognizer, 'for_context', return_value=rec), \
+                        patch.object(rec, '_image', wraps=rec._image) as normalize:
+                    state = rt._observe()
+                rt.controller.post_screencap.assert_called_once()
+                normalize.assert_called_once()
+                self.assertEqual([c.owner_slot for c in state.cards],
+                                 [2 if i in marked else 3 for i in range(1, 6)])
+                self.assertEqual(rt._decide(state).picks, (
+                    CardPick(PrimitiveKind.SELECT_CARD, slots[0]), CardPick(PrimitiveKind.SELECT_NP, 1),
+                    CardPick(PrimitiveKind.SELECT_CARD, slots[1])))
+
+    def test_offset_support_badges_need_white_background_and_red_text(self):
+        for region in ('CN', 'JP'):
+            rec = ComposedCardRecognizer(region=region)
+            fixture = ROOT / f'tests/fixtures/battle_frontline/{region.lower()}_command_support_buff.png'
+            badge = cv2.imdecode(np.fromfile(fixture, np.uint8), cv2.IMREAD_COLOR)
+            gray = cv2.cvtColor(cv2.cvtColor(badge, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+            base = canvas()
+            place(base, rec.composer.compose('4000100', 'arts', region=region), 1)
+            for x, y in ((141, 417), (142, 417), (141, 418), (142, 418)):
+                for case, sample, owner in (('normal', badge, 2), ('dark', badge // 2, None), ('gray', gray, None)):
+                    with self.subTest(region=region, x=x, y=y, case=case):
+                        image = base.copy()
+                        image[y:y + 26, x:x + 90] = sample
+                        card = rec.detect(image, self.roster[:3], support_slot=2)[0]
+                        self.assertEqual(card.owner_slot, owner)
+                        if owner is None:
+                            self.assertEqual(card.reason, 'duplicate_owner_badge_unconfirmed')
+
+    def test_own_artoria_buster_with_weak_badge_match_needs_clear_portrait(self):
+        rec = ComposedCardRecognizer(region='CN')
+        image = canvas()
+        fixture = ROOT / 'tests/fixtures/battle_frontline/cn_artoria_own_buster.png'
+        image[374:656, 768:1024] = cv2.imdecode(np.fromfile(fixture, np.uint8), cv2.IMREAD_COLOR)
+
+        def fourth():
+            return rec.detect(image, ('100100', '100100', '500800'), support_slot=1)[3]
+
+        card = fourth()
+        self.assertEqual((card.owner_slot, card.color), (2, CardColor.BUSTER))
+        # 白底残片仍在搜索区，即使原头像可见也不能用弱匹配认定为自有。
+        original = image[406:410, 940:944].copy()
+        image[406:410, 940:944] = 255
+        self.assertIsNone(fourth().owner_slot)
+        # 右半仍可见，但左半被遮挡，不能按完整头像确认自有。
+        image[406:410, 940:944] = original
+        image[422:438, 932:950] = 0
+        self.assertIsNone(fourth().owner_slot)
+
+    def test_obscured_badge_is_not_evidence_for_own_copy(self):
+        rec = ComposedCardRecognizer(region='CN')
+        image = canvas()
+        place(image, rec.composer.compose('4000100', 'arts', region='CN'), 1)
+        image[416:442, 140:230] = 230
+        result = rec.detect(image, self.roster[:3], support_slot=2)[0]
+        self.assertTrue(result.visual_present)
+        self.assertIsNone(result.owner_slot)
+        self.assertEqual(result.reason, 'duplicate_owner_badge_unconfirmed')
 
 
 class ComposedCardTests(unittest.TestCase):
@@ -124,6 +325,42 @@ class ComposedCardTests(unittest.TestCase):
         self.assertTrue(results[1].visual_present)
         self.assertFalse(results[2].visual_present)
 
+    def test_three_np_plan_recovers_tonelico_after_the_hud_misses_her(self):
+        image = canvas()
+        frontline = ('501900', None, '504400')
+        candidates = ('504500', '505300', '504400', '501900', '500200', '501500')
+        order = (1, 3, 2)
+        plan = BattlePlan(turns=(TurnPlan(
+            np_order=order,
+            card_sequence=tuple(PlannedCard(PrimitiveKind.SELECT_NP, slot) for slot in order),
+        ),))
+        decider = RuleDecider(CardPolicy(native_strategy=NativeCardStrategy(enabled=True)), plan=plan)
+
+        place(image, self.compose('501900', kind='np', variant=2, region='CN'), 1, 'np')
+        place(image, self.compose('504400', kind='np', region='CN'), 3, 'np')
+        cv2.putText(image, 'TARGET', (600, 205), cv2.FONT_HERSHEY_SIMPLEX, .8, (230, 230, 230), 2)
+
+        def observe(*, blocked=False, formation_candidates=candidates):
+            def recognize(node, _):
+                hit = node == '战斗_选卡场景' or (blocked and node == '战斗_宝具卡2_封印')
+                return SimpleNamespace(hit=hit, best_result=SimpleNamespace(score=.99) if hit else None)
+
+            return perception.build(SimpleNamespace(run_recognition=recognize), image,
+                                    frontline_servant_ids=frontline, candidate_servant_ids=formation_candidates,
+                                    composed_recognizer=self.recognizer)
+
+        self.assertEqual([card.servant_slot for card in observe().np_cards], [1, 3])
+        place(image, self.compose('505300', 'buster', kind='np', region='CN', file='505310.png'), 2, 'np')
+        self.assertEqual([card.servant_slot for card in observe(formation_candidates=()).np_cards], [1, 3])
+        state = observe()
+        self.assertEqual([(card.servant_slot, card.owner_servant_id, card.available) for card in state.np_cards],
+                         [(1, '501900', True), (2, '505300', True), (3, '504400', True)])
+        self.assertEqual(decider.decide(state).picks,
+                         tuple(CardPick(PrimitiveKind.SELECT_NP, slot) for slot in order))
+        sealed = observe(blocked=True)
+        self.assertFalse(sealed.np_cards[1].available)
+        self.assertNotIn(CardPick(PrimitiveKind.SELECT_NP, 2), decider.decide(sealed).picks)
+
     def test_duplicate_face_identity_does_not_guess_slot_but_np_uses_physical_slot(self):
         image = canvas()
         place(image, self.compose(), 1)
@@ -145,6 +382,53 @@ class ComposedCardTests(unittest.TestCase):
                 result = self.recognizer.detect_np(image, ROSTER)[1]
                 self.assertTrue(result.visual_present)
                 self.assertTrue(result.template.startswith(region + '/'))
+
+    def test_loaded_layer_selects_one_bank_for_face_and_np_even_when_option_disagrees(self):
+        self.addCleanup(ComposedCardRecognizer.default.cache_clear)
+        attach = {}
+        ctx = SimpleNamespace(
+            get_node_data=lambda name: {'attach': attach} if name == '资源包配置' else None,
+            run_recognition=lambda node, _: SimpleNamespace(hit=node == '战斗_选卡场景'),
+        )
+        for loaded, configured, region in (('cn', 'base', 'CN'), ('base', 'cn', 'JP')):
+            with self.subTest(loaded=loaded):
+                attach.update(loaded_resource_package=loaded, resource_package=configured)
+                bank = ComposedCardRecognizer.for_context(ctx)
+                self.assertEqual(bank.regions, (region,))
+                image = canvas()
+                place(image, self.compose(region=region), 1)
+                place(image, self.compose(kind='np', region=region), 2, 'np')
+                state = perception.build(ctx, image, frontline_servant_ids=(None, '105900', None),
+                                         enemy_slots=())
+                self.assertIs(ComposedCardRecognizer.for_context(ctx), bank)
+                self.assertEqual(state.cards[0].owner_slot, 2)
+                self.assertEqual([card.servant_slot for card in state.np_cards], [2])
+                for card in (state.cards[0], state.np_cards[0]):
+                    self.assertTrue(card.owner_template.startswith(region + '/'))
+                for kind in ('face', 'np'):
+                    templates = bank._prepare('105900', kind).templates
+                    self.assertTrue(templates)
+                    self.assertTrue(all(t.name.startswith(region + '/') for t in templates))
+
+    def test_unconfirmed_layer_keeps_dual_region_fallback(self):
+        self.addCleanup(ComposedCardRecognizer.default.cache_clear)
+        auto = ComposedCardRecognizer.for_context(object())
+        self.assertEqual(auto.regions, ('JP', 'CN'))
+        for node in (None, {}, {'attach': None}, {'attach': {'resource_package': 'cn'}},
+                     {'attach': {'loaded_resource_package': 'invalid'}}):
+            with self.subTest(node=node):
+                ctx = SimpleNamespace(get_node_data=lambda _: node)
+                self.assertIs(ComposedCardRecognizer.for_context(ctx), auto)
+
+    def test_cn_missing_localized_np_assets_never_use_available_jp_names(self):
+        recognizer = ComposedCardRecognizer(self.project, region='CN')
+        recognizer._np_manifests.clear()
+        image = canvas()
+        place(image, self.compose(kind='np', region='JP'), 2, 'np')
+        result = recognizer.detect_np(image, (None, '105900', None))[1]
+        self.assertFalse(result.visual_present)
+        self.assertFalse(result.authoritative)
+        self.assertEqual(result.reason, 'candidate_assets_incomplete')
 
     def test_unknown_or_missing_assets_never_claim_authoritative_absence(self):
         image = canvas()

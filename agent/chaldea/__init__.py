@@ -33,6 +33,8 @@ _BUNDLED_BATTLE_PRESETS = frozenset({
     "地狱的试炼_202611_天魔轰临_枪AE双核.json",
     "地狱的试炼_202611_天魔轰临_冠妖兰莉莉丝.json",
     "地狱的试炼_202611_天魔轰临_阶段续航.json",
+    "地狱的试炼_202612_全任务_B1_农神队_指定击杀9T.json",
+    "地狱的试炼_202612_全任务_B2_农神队_善属性生还5T.json",
 })
 
 
@@ -153,6 +155,18 @@ def _is_battle_document(data: object) -> bool:
     )
 
 
+def bundled_battle_preset_path(name: str) -> Optional[Path]:
+    """内置列表只读随包资源，避免被 config/Battle 中的同名编辑稿覆盖。"""
+    if name not in _BUNDLED_BATTLE_PRESETS:
+        return None
+    root = Path(__file__).resolve().parents[2]
+    for folder in (root / "assets/resource/base", root / "resource/base"):
+        preset = folder / "battle_presets" / name
+        if preset.is_file():
+            return preset
+    return None
+
+
 def _load_local_file(source: str) -> Optional[dict]:
     """尝试把输入当作本地文件路径/文件名加载 BattleShareData。
 
@@ -196,26 +210,22 @@ def _load_local_file(source: str) -> Optional[dict]:
     # 用户的同名文件即使损坏也不能被示例静默替代；显式路径不做回退。
     if is_explicit_path or local_exists:
         return None
-    project_root = Path(__file__).resolve().parents[2]
-    for resource_root in (project_root / "assets/resource/base", project_root / "resource/base"):
-        for name in names:
-            if name not in _BUNDLED_BATTLE_PRESETS:
-                continue
-            preset = resource_root / "battle_presets" / name
-            if preset.is_file():
-                data = _load_cache_file(str(preset))
-                if _is_battle_document(data):
-                    mfaalog.info(f"[Chaldea] 使用内置试炼示例（可另存为本地方案）: {preset}")
-                    return data
+    for name in names:
+        preset = bundled_battle_preset_path(name)
+        if preset is not None:
+            data = _load_cache_file(str(preset))
+            if _is_battle_document(data):
+                mfaalog.info(f"[Chaldea] 使用内置试炼示例（可另存为本地方案）: {preset}")
+                return data
     return None
 
 
-def fetch_share_data(source: str):
+def fetch_share_data(source: str, *, allow_network: bool = True):
     """下载 + 解码 Chaldea BattleShareData（BBC 与 auto-battle 共用入口）。
 
     解析 source（team_id / quest_id / URL / data= 压缩串），按需从 Chaldea
     API 下载（team_id / quest_id）或离线解码（data= 内联数据），返回解码后的
-    BattleShareData dict。
+    BattleShareData dict。allow_network=False 时只读取已有缓存和离线来源。
 
     Returns:
         (share_data, quest_id, team_id)：
@@ -250,7 +260,7 @@ def fetch_share_data(source: str):
             team_id = str(team_id)
             quest_id = (share_data.get("quest") or {}).get("id", "0")
             mfaalog.info(f"[Chaldea] 使用缓存队伍, 跳过下载: team_id={team_id}")
-        else:
+        elif allow_network:
             mfaalog.info(f"[Chaldea] 按 team_id={team_id} 下载队伍...")
             team_resp = fetch_team_by_id(team_id)
             if team_resp and "content" in team_resp:
@@ -271,7 +281,7 @@ def fetch_share_data(source: str):
         if share_data:
             mfaalog.info(f"[Chaldea] 使用缓存队伍, 跳过搜索: quest_id={quest_id}")
             team_id = "cached"
-        else:
+        elif allow_network:
             mfaalog.info(f"[Chaldea] 按 quest_id={quest_id} 搜索队伍...")
             teams = fetch_teams_by_quest(quest_id, phase=None, limit=10)
             mfaalog.info(f"[Chaldea] 获取到 {len(teams)} 个队伍")
@@ -285,13 +295,23 @@ def fetch_share_data(source: str):
             else:
                 logger.error("[Chaldea] 该关卡无可用队伍数据。")
                 mfaalog.error(f"[Chaldea] 该关卡无可用队伍数据: quest_id={quest_id}")
-    else:
+    elif allow_network:
         logger.error("[Chaldea] 无法解析输入来源。")
         mfaalog.error(f"[Chaldea] 无法解析输入来源: {source[:100]}")
 
     mfaalog.info(f"[Chaldea] fetch_share_data 完成: share_data={'有' if share_data else '无'} quest_id={quest_id} team_id={team_id}")
 
     return share_data, quest_id, team_id
+
+
+def try_read_cached_share(source: str) -> Optional[dict]:
+    """供编队预检和跳过方案时的提醒使用。缓存缺失或内容损坏时沿用原流程。"""
+    try:
+        data, _, _ = fetch_share_data(source, allow_network=False)
+    except (ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+        logger.warning("[Chaldea] 无法预读本地方案：%s", exc)
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def fetch_and_convert(source: str, output_dir: Optional[str] = None) -> Optional[str]:
@@ -310,6 +330,14 @@ def fetch_and_convert(source: str, output_dir: Optional[str] = None) -> Optional
         logger.error("[Chaldea] 数据结构提取失败。")
         return None
 
+    # 编辑器的独立分享导入进程只需解码数据，转换 BBC 时才加载战斗模块。
+    try:
+        from ..battle.data.chaldea_roster import rotation_enabled
+    except ImportError:
+        from battle.data.chaldea_roster import rotation_enabled
+
+    if rotation_enabled(share_data.get("maaBondRotation")):
+        mfaalog.warning("外置 BBC 战斗不支持「满羁绊自动换人」，已忽略该设置并继续转换方案。需要自动换人时，请选择原生自动战斗连续刷同一关。")
     bbc_config = chaldea_to_bbc(share_data)
 
     if not bbc_config:

@@ -88,6 +88,224 @@ class CatalogueTests(unittest.TestCase):
         self.assertIn("https://api.atlasacademy.io/nice/JP/war/8413", data["sources"]["atlasWars"])
 
 
+class EventCatalogueTests(unittest.TestCase):
+    def setUp(self):
+        for cache in (common._event_catalogue, common._wars_with_free_quest_candidates, common._event_free_quests):
+            cache.cache_clear()
+            self.addCleanup(cache.cache_clear)
+        common._cache.clear()
+        common._latest_totals.clear()
+        self.addCleanup(common._cache.clear)
+        self.addCleanup(common._latest_totals.clear)
+        self.requests = []
+        self.event_data = {
+            "basic_event.json": [
+                {"id": 80627, "name": "ハロウィン", "startedAt": 200, "warIds": [8412]},
+                {"id": 80626, "name": "前回のイベント", "startedAt": 100, "warIds": [8411]},
+                {"id": 80637, "name": "冠位名代戦", "startedAt": 300, "warIds": [8413]},
+                {"id": 80400, "name": "終章", "startedAt": 500, "warIds": [407]},
+                {"id": 80650, "name": "キャンペーン", "startedAt": 600, "warIds": []},
+            ],
+            "basic_war.json": [
+                {"id": 8411, "eventId": 80626, "longName": "前回のイベント", "flags": ["isEvent"]},
+                {"id": 8412, "eventId": 80627, "longName": "ハロウィン", "flags": ["isEvent"]},
+                {"id": 8413, "eventId": 80637, "longName": "冠位名代戦", "flags": []},
+                {"id": 407, "eventId": 80400, "longName": "終章", "flags": ["isEvent", "mainScenario"]},
+            ],
+            "war_names.json": {"ハロウィン": {"CN": "万圣节\n活动"}},
+            "8412": {"id": 8412, "eventId": 80627, "spots": [{"quests": [
+                self.quest(94161106, "90"), self.quest(94161107, "90+"),
+                self.quest(94161108, "90++", phases=[1, 2]), self.quest(94161109, "100★"),
+                self.quest(94161101, "70"), self.quest(94161111, ""),
+                self.quest(1, "200", type="main"), self.quest(2, "200", afterClear="close"),
+                self.quest(3, "200", flags=["raid"]), self.quest(4, "200", flags=["dropFirstTimeOnly"]),
+                self.quest(5, "200", flags=["noBattle"]), self.quest(6, "200", phases=[]),
+                self.quest(7, "99", consumeType="ap", consume=999),
+                self.quest(8, "80", phases=[1, 2], phasesNoBattle=[2]),
+            ]}]},
+            "8411": {"id": 8411, "eventId": 80626, "spots": []},
+        }
+        self.cn_data = {
+            "basic_event.json": [
+                {"id": 80586, "name": "最终物资\n补给作战", "startedAt": 100, "endedAt": 900, "warIds": [8408]},
+            ],
+            "basic_war.json": [
+                {"id": 8408, "eventId": 80586, "longName": "最終物資補給作戦", "flags": ["isEvent"]},
+            ],
+            "8408": {"id": 8408, "eventId": 80586, "spots": [{"quests": [self.quest(94160001, "90+", phases=[3], phasesWithEnemies=[])]}]},
+        }
+        patcher = patch.object(common, "_event_json", side_effect=self.fetch)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def quest(quest_id, level, **changes):
+        quest = {"id": quest_id, "name": f"副本 {quest_id}", "recommendLv": level,
+                 "type": "event", "afterClear": "repeatLast", "phases": [1]}
+        quest.update(changes)
+        return quest
+
+    def fetch(self, url, _expected_type, _subject):
+        target = urllib.parse.urlsplit(url)
+        path = target.path.rsplit("/", 1)[-1]
+        is_cn = "/CN/" in target.path
+        self.requests.append(("CN:" if is_cn else "") + path)
+        data = self.cn_data if is_cn else self.event_data
+        if path == "search":
+            params = urllib.parse.parse_qs(target.query)
+            self.assertEqual(params["type"], ["event", "free"])
+            return [{**quest, "warId": int(war_id), "phase": phase}
+                    for war_id in params["warId"]
+                    for spot in data[war_id]["spots"]
+                    for quest in spot.get("quests", [])
+                    for phase in quest["phases"]]
+        return data[path]
+
+    @staticmethod
+    def names(result):
+        return [(event["id"], event["name"]) for event in result["events"]]
+
+    def test_catalog_localizes_and_orders_activities_without_fetching_wars(self):
+        expected = [("80627", "万圣节 活动"), ("80626", "前回のイベント")]
+        result = common.common_team_event_catalog()
+        self.assertEqual((result["region"], result["scope"]), ("JP", "all"))
+        self.assertEqual(self.names(result), expected)
+        self.assertEqual(self.names(common.common_team_event_catalog("JP", "all")), expected)
+        self.assertCountEqual(self.requests, ["basic_event.json", "basic_war.json", "war_names.json"])
+
+    def test_active_scope_uses_time_window_and_only_includes_activities_with_free_quests(self):
+        day = 86400
+        self.event_data["basic_event.json"] = [
+            {"id": 1, "startedAt": 1000, "endedAt": 2000, "warIds": [1001]},
+            {"id": 2, "startedAt": 900, "endedAt": 1500, "warIds": [1002]},
+            {"id": 3, "startedAt": 0, "endedAt": 181 * day, "warIds": [1003]},
+            {"id": 4, "startedAt": 100, "endedAt": 1000, "warIds": [1004]},
+            {"id": 5, "startedAt": 1001, "endedAt": 3000, "warIds": [1005]},
+            {"id": 6, "startedAt": 0, "endedAt": 180 * day, "warIds": [1006]},
+            {"id": 7, "startedAt": 0, "endedAt": 181 * day, "warIds": [1007]},
+            {"id": 8, "startedAt": 0, "endedAt": 181 * day, "warIds": [1008]},
+        ]
+        self.event_data["basic_war.json"] = [
+            {"id": war_id, "eventId": war_id - 1000, "longName": f"活动 {war_id - 1000}", "flags": ["isEvent"]}
+            for war_id in range(1001, 1009)
+        ]
+        for event_id in (1, 2, 3, 6, 7, 8):
+            war_id = 1000 + event_id
+            quests = [self.quest(event_id * 100, "90")]
+            if event_id == 7:
+                quests = []
+            elif event_id == 8:
+                quests = [self.quest(94050999, "99", consumeType="ap", consume=999),
+                          self.quest(94050888, "99", phases=[1, 2], phasesNoBattle=[2])]
+            self.event_data[str(war_id)] = {"id": war_id, "eventId": event_id, "spots": [{"quests": quests}]}
+        with patch.object(common.time, "time", return_value=1000):
+            result = common.common_team_event_catalog("JP", "active")
+            self.assertEqual(common.common_team_event_catalog("JP", "active"), result)
+        self.assertCountEqual(self.requests, ["basic_event.json", "basic_war.json", "war_names.json",
+                                              "search", "1001", "1002", "1003", "1006", "1008"])
+        self.assertEqual((result["region"], result["scope"]), ("JP", "active"))
+        # 结束时刻那一秒不算进行中；恰好 180 天仍按限时活动排序。
+        self.assertEqual([event["id"] for event in result["events"]], ["2", "1", "6", "3"])
+        self.assertEqual([event["permanent"] for event in result["events"]], [False, False, False, True])
+        self.assertEqual(result["events"][0], {"id": "2", "name": "活动 2", "startedAt": 900, "endedAt": 1500, "permanent": False})
+        self.assertEqual([event["id"] for event in common.common_team_event_catalog("JP", "all")["events"]],
+                         ["5", "1", "2", "4", "8", "7", "6", "3"])
+
+    def test_cn_region_reads_cn_data_without_translation(self):
+        # 国服用活动名（公告标题），不用尚未汉化的 war 名，也不查日服译名。
+        self.event_data["war_names.json"]["最終物資補給作戦"] = {"CN": "不应使用"}
+        with patch.object(common.time, "time", return_value=500):
+            result = common.common_team_event_catalog("CN", "active")
+        self.assertEqual(self.names(result), [("80586", "最终物资 补给作战")])
+        quests = common.common_team_event_quests("80586", "CN")
+        self.assertEqual((quests["eventId"], quests["region"]), ("80586", "CN"))
+        self.assertEqual([quest["id"] for quest in quests["quests"]], ["94160001"])
+        self.assertCountEqual(self.requests, ["CN:basic_event.json", "CN:basic_war.json", "CN:search", "CN:8408"])
+        with self.assertRaisesRegex(EditorError, "没有所选活动"):
+            common.common_team_event_quests("80627", "CN")
+        with self.assertRaisesRegex(EditorError, "没有所选活动"):
+            common.common_team_event_quests("80586", "JP")
+
+    def test_regions_are_cached_separately(self):
+        with patch.object(common.time, "time", return_value=500):
+            for _ in range(2):
+                common.common_team_event_catalog("JP", "all")
+                common.common_team_event_catalog("CN", "active")
+        self.assertCountEqual(self.requests, ["basic_event.json", "basic_war.json", "war_names.json",
+                                              "CN:basic_event.json", "CN:basic_war.json", "CN:search", "CN:8408"])
+
+    def test_active_scope_limits_remote_war_fanout_before_detail_requests(self):
+        with patch.object(common.time, "time", return_value=500), patch.object(common, "MAX_EVENT_WAR_REQUESTS", 0):
+            with self.assertRaisesRegex(EditorError, "活动地图过多"):
+                common.common_team_event_catalog("CN", "active")
+        self.assertCountEqual(self.requests, ["CN:basic_event.json", "CN:basic_war.json"])
+
+    def test_rejects_unknown_region_and_scope(self):
+        for call in (lambda: common.common_team_event_catalog("NA", "all"),
+                     lambda: common.common_team_event_catalog("JP", "upcoming"),
+                     lambda: common.common_team_event_quests("80627", "jp"),
+                     lambda: common.search_common_teams("94161108", event_id="80627", region="TW")):
+            with self.assertRaises(EditorError) as raised:
+                call()
+            self.assertEqual(raised.exception.status, 400)
+        self.assertEqual(self.requests, [])
+
+    def test_search_cache_and_result_are_per_region(self):
+        self.cn_data["basic_event.json"].append({"id": 80627, "startedAt": 1, "endedAt": 2, "warIds": [8412]})
+        self.cn_data["basic_war.json"].append({"id": 8412, "eventId": 80627, "longName": "万圣节", "flags": ["isEvent"]})
+        self.cn_data["8412"] = copy.deepcopy(self.event_data["8412"])
+        with patch.object(common, "_request_json", return_value={"total": 1, "data": [row(10, quest_id=94161108, phase=2)]}) as request:
+            jp = common.search_common_teams("94161108", event_id="80627")
+            cn = common.search_common_teams("94161108", event_id="80627", region="CN")
+            common.search_common_teams("94161108", event_id="80627", region="CN")
+        self.assertEqual((jp["region"], cn["region"]), ("JP", "CN"))
+        self.assertEqual(request.call_count, 2)
+
+    def test_quests_exclude_non_free_content_and_sort_levels_descending(self):
+        result = common.common_team_event_quests("80627")
+        self.assertEqual((result["eventId"], result["region"]), ("80627", "JP"))
+        self.assertEqual([q["level"] for q in result["quests"]], ["100★", "90++", "90+", "90", "70", "—"])
+        self.assertEqual([q["id"] for q in result["quests"]],
+                         ["94161109", "94161108", "94161107", "94161106", "94161101", "94161111"])
+        self.assertEqual(common.common_team_event_quests("80626"), {"eventId": "80626", "region": "JP", "quests": []})
+
+    def test_latest_team_totals_use_the_remote_quest_and_phase(self):
+        jp_quest = {"id": "94161108", "questIds": [94161108], "phase": 2}
+        cn_quest = {**jp_quest, "phase": 3}
+
+        def teams(query):
+            phase = dict(query)["phase"]
+            return {"total": 30 if phase == 2 else 9, "data": []}
+
+        with patch.object(common, "_request_json", side_effect=teams) as request:
+            self.assertEqual(common._search_page(jp_quest, "created", 0)[1], 30)
+            self.assertEqual(common._search_page(cn_quest, "created", 0)[1], 9)
+            self.assertEqual(common._search_page(jp_quest, "created", 0)[1], 30)
+        self.assertEqual(request.call_count, 5)
+
+    def test_search_uses_only_the_selected_quest_and_its_last_phase(self):
+        with patch.object(common, "_request_json", return_value={"total": 3, "data": [
+            row(10, quest_id=94161108, phase=2), row(11, quest_id=94161107, phase=2),
+            row(12, quest_id=94161108, phase=1),
+        ]}) as request:
+            result = common.search_common_teams("94161108", event_id="80627")
+            self.assertEqual((result["eventId"], result["questId"], result["phase"]), ("80627", "94161108", 2))
+            self.assertEqual([team["id"] for team in result["teams"]], [10])
+            request.assert_called_once_with([("questId", 94161108), ("phase", 2), ("sort", "upvotes"),
+                                             ("limit", common.PAGE_SIZE), ("offset", 0)])
+            with self.assertRaisesRegex(EditorError, "不在当前活动"):
+                common.search_common_teams("94161108", event_id="80626")
+            request.assert_called_once()
+
+    def test_rejects_unknown_event_and_mismatched_war(self):
+        with self.assertRaisesRegex(EditorError, "没有所选活动"):
+            common.common_team_event_quests("80699")
+        self.assertNotIn("80699", self.requests)
+        self.event_data["8412"]["eventId"] = 80626
+        with self.assertRaisesRegex(EditorError, "列表无法读取"):
+            common.common_team_event_quests("80627")
+
+
 class CommonTeamSearchTests(unittest.TestCase):
     def setUp(self):
         common._cache.clear()
@@ -123,7 +341,8 @@ class CommonTeamSearchTests(unittest.TestCase):
         self.assertEqual(times, sorted(times, reverse=True))
 
     def test_latest_realigns_after_deletion_and_does_not_page_beyond_results(self):
-        common._latest_totals[QUEST] = (common.time.monotonic(), 30)
+        quest = next(quest for quest in common.common_team_catalog()["quests"] if quest["id"] == QUEST)
+        common._latest_totals[(tuple(quest["questIds"]), quest["phase"])] = (common.time.monotonic(), 30)
         responses = [{"total": 20, "data": [row(19), row(20)]},
                      {"total": 20, "data": [row(i) for i in range(9, 21)]}]
         with patch.object(common, "_request_json", side_effect=responses) as request:
@@ -214,6 +433,12 @@ class CommonTeamSearchTests(unittest.TestCase):
 
 
 class CommonTeamGrandEquipTests(unittest.TestCase):
+    def test_empty_role_flags_do_not_create_support_previews(self):
+        for role in ("friend", "fixed", "npc"):
+            with self.subTest(role=role):
+                self.assertIsNone(common._slot({"supportType": role, "svtId": 0,
+                                                 "equip1": {"id": None, "limitBreak": False}}))
+
     def test_full_grand_equips_and_effect_preserve_imported_data(self):
         # Shape observed in public Chaldea team 108073: three independent CEs,
         # with NP50 stored on the class board rather than on equip2 itself.

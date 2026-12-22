@@ -6,7 +6,7 @@
         }
     },
     "编队身份-采集": {
-        "doc": "优先复用同一原生任务、本场 Chaldea 编队成功保存后的最终复核结果，完整时跳过重复身份采样，部分已知时只识别未知槽位。没有可复用结果则只读采集六槽；采集异常清除旧快照并走通用策略。实际开始按钮和弹窗流程不跳过，见“进本-实际点击队伍确认”。",
+        "doc": "复用本场“执行手动编队检查”或“执行自动编队”发布的最终复核结果，完整时直接沿用。关闭编队限制处理且固定回合方案用不到未指定候补时，可保留其未知身份。需要确认其身份、执行羁绊补齐或检查满羁绊时，按原流程采集未知槽位。没有可复用结果则只读采集六槽，各槽独立记录助战标记。国服双人战实图回放中，锁链遮住的禁用槽记为空位；多个助战遇固定成员横幅遮挡时，用头像上部复核，沿用原阈值和分差。限制判定见“主线限制-多个助战”。采集异常清除旧快照并走通用策略。实际开始按钮和弹窗流程见“进本-实际点击队伍确认”。",
         "action": {
             "type": "Custom",
             "param": {
@@ -40,7 +40,7 @@
                     "pretender": ["battle/职阶/Pretender_Golden.png", "battle/职阶/Pretender_Grand.png"],
                     "moonCancer": ["battle/职阶/MoonCancer_Golden.png", "battle/职阶/MoonCancer_Grand.png"],
                     "beast": ["battle/职阶/Beast_Golden.png"],
-                    "unBeast": ["battle/职阶/UnBeast_Golden.png", "battle/职阶/UnBeast_Grand.png"]
+                    "unBeast": ["battle/职阶/UnBeast_Grand.png"]
                 },
                 "class_groups": {
                     "saber": ["saber"],
@@ -57,11 +57,12 @@
                     "foreigner": ["foreigner"],
                     "pretender": ["pretender"],
                     "moonCancer": ["moonCancer"],
-                    "beast": ["beast"],
+                    "beast": ["beast", "unBeast"],
                     "unBeast": ["unBeast"]
                 }
             }
         },
+        "post_delay": 0,
         "on_error": [],
         "next": [
             "进本-实际点击队伍确认"
@@ -76,12 +77,15 @@
         "on_error": []
     },
     "编队身份-第1帧": {
+        "doc": "保留采样前的等待。身份识别完成后该节点没有操作，直接返回采集结果，下一步仍重新识别开始按钮。",
         "recognition": {
             "type": "Custom",
             "param": {
                 "custom_recognition": "formation_identity_frame"
             }
         },
+        "pre_delay": 0,
+        "post_delay": 0,
         "timeout": 60000,
         "on_error": []
     },
@@ -98,6 +102,7 @@
             "use_support_substitution": false
         },
         "next": [
+            "进本-已标记限制编队",
             "执行羁绊补齐自动编队"
         ],
         "on_error": []
@@ -114,6 +119,7 @@
             "chaldea_import_source": ""
         },
         "next": [
+            "进本-已标记限制编队",
             "手动编队检查完成"
         ],
         "on_error": []
@@ -932,6 +938,12 @@
         "next": [],
         "on_error": []
     },
-    "自动编队完成": {},
-    "手动编队检查完成": {}
+    "自动编队完成": {
+        "pre_delay": 0,
+        "post_delay": 0
+    },
+    "手动编队检查完成": {
+        "pre_delay": 0,
+        "post_delay": 0
+    }
 }

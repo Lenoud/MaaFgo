@@ -1,8 +1,10 @@
-"""MXU must contain a self-contained offline editor, without local caches."""
+"""Verify the MXU package layout and its self-contained offline editor."""
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -30,10 +32,13 @@ class MxuPackagingTests(unittest.TestCase):
             "agent/battle_editor/__init__.py", "agent/battle_editor/main.py",
             "agent/battle_editor/launcher.py", "agent/battle_editor/server.py",
             "agent/battle_editor/catalog.py", "agent/battle_editor/storage.py",
-            "agent/support_ce.py",
+            "agent/support_ce.py", "agent/inventory_lock.py",
+            "agent/battle_editor/capture_inventory.py", "agent/battle_editor/inventory_storage.py",
             "agent/battle_editor/validation.py", "agent/battle_editor/bond_optimizer.py",
             "agent/battle_editor/special_choices.py", "agent/battle/core/special_skills.py",
             "agent/battle/core/advanced_strategy.py",
+            "agent/battle/data/chaldea_roster.py", "agent/battle/data/extra_turns.py",
+            "agent/battle/data/support_forms.py",
             "agent/battle_editor/equip_filters.py",
             "agent/battle_editor/np_cards.py", "agent/battle_editor/np_card_metadata.py",
             "agent/battle_editor/screenshot_import.py", "agent/battle/perception/formation_candidates.py",
@@ -41,10 +46,15 @@ class MxuPackagingTests(unittest.TestCase):
             "agent/battle_editor/share_image.py",
             "agent/battle_editor/chaldea_image.py",
             "agent/battle_editor/common_teams.py",
+            "agent/battle_editor/ai_team/http.py", "agent/battle_editor/ai_team/chat.py",
+            "agent/battle_editor/ai_team/chat_tools.py", "agent/battle_editor/ai_team/settings.py",
+            "agent/battle_editor/ai_team/mxu_tasks.py",
+            "agent/battle_editor/ai_team/openai_compat.py", "agent/battle_editor/ai_team/mxu_secret.py",
+            "docs/AI组队使用说明.md",
             "agent/battle_editor/bbc_import.py", "agent/chaldea/bbc_importer.py", "agent/chaldea/bbc_special_skills.py", "agent/chaldea/servant_types.py",
             "agent/custom/battle_editor_action.py", "agent/custom/bond_matcher.py",
             "agent/chaldea/servant_aliases.py", "agent/battle/card_composer.py",
-            "agent/battle/perception/composed_card.py",
+            "agent/battle/perception/composed_card.py", "agent/battle/perception/wave.py",
             "打开编队编辑器.cmd", "docs/HTML编队与战斗逻辑工具使用说明.md",
         ):
             self.write(relative, "fixture")
@@ -56,6 +66,8 @@ class MxuPackagingTests(unittest.TestCase):
         self.document("assets/interface.json", {"version": "source-version", "agent": {}})
         self.document("assets/tasks/编队与战斗编辑器.json", {"task": []})
         self.document("assets/options/编队与战斗编辑器.json", {"option": {}})
+        self.document("assets/options/AI组队.json", {"option": {}})
+        self.document("agent/battle_editor/data/ai_team_planner.json", {})
         self.write("agent/battle_editor/data/ui/media/formation.webp", b"webp-fixture")
         self.write("agent/battle_editor/data/media/skill/skill.png", b"skill-fixture")
         self.write("assets/resource/base/image/CommandCards/_composition/shared/frame.png", b"np-fixture")
@@ -119,7 +131,15 @@ class MxuPackagingTests(unittest.TestCase):
         self.assertTrue((self.output / "打开编队编辑器.cmd").is_file())
         self.assertTrue((self.output / "tasks/编队与战斗编辑器.json").is_file())
         self.assertTrue((self.output / "options/编队与战斗编辑器.json").is_file())
+        for relative in ("options/AI组队.json", "docs/AI组队使用说明.md",
+                         "agent/battle_editor/data/ai_team_planner.json", "agent/battle_editor/ai_team/chat.py",
+                         "agent/battle_editor/ai_team/mxu_tasks.py"):
+            self.assertTrue((self.output / relative).is_file(), relative)
         self.assertTrue((self.output / "agent/battle_editor/common_teams.py").is_file())
+        self.assertTrue((self.output / "agent/battle/data/chaldea_roster.py").is_file())
+        self.assertTrue((self.output / "agent/battle/data/extra_turns.py").is_file())
+        self.assertTrue((self.output / "agent/battle/data/support_forms.py").is_file())
+        self.assertTrue((self.output / "agent/battle/perception/wave.py").is_file())
         self.assertTrue((self.output / "agent/battle_editor/data/grand_quests.json").is_file())
         for relative in ("agent/custom/mystic_code.py", "agent/custom/mfaalog.py",
                          "agent/custom/mystic_code_data.json",
@@ -155,6 +175,9 @@ class MxuPackagingTests(unittest.TestCase):
 
     def test_missing_offline_metadata_and_runtime_modules_are_rejected(self):
         for relative in ("agent/battle_editor/data/catalog.json", "agent/battle_editor/data/np_cards.json",
+                         "assets/options/AI组队.json", "agent/battle_editor/ai_team/chat.py",
+                         "agent/battle_editor/ai_team/mxu_tasks.py",
+                         "agent/battle_editor/data/ai_team_planner.json",
                          "agent/support_ce.py",
                          "agent/battle/card_composer.py", "agent/custom/bond_matcher.py",
                          "agent/battle_editor/screenshot_import.py", "agent/battle/perception/formation_candidates.py",
@@ -235,6 +258,69 @@ class MxuPackagingTests(unittest.TestCase):
         packages = {line.split("==")[0].split(">=")[0].strip().lower()
                     for line in (ROOT / "requirements.txt").read_text("utf-8").splitlines()}
         self.assertTrue({"opencv-python-headless", "numpy", "psutil", "highspy"}.issubset(packages))
+
+
+class MxuPythonPackagingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="mxu-runtime 中文 ")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.source = root / "install/python"
+        self.output = root / "install-mxu"
+        self.site_packages = Path("Lib/site-packages")
+        self.record = self.site_packages / "maafw-5.16.1.dist-info/RECORD"
+        self.wheel_files = {"MaaFramework.dll": b"framework", "plugins/format.json": b"plugin"}
+        self.write(self.source / "python.exe", b"embedded python")
+        self.write(self.source / self.site_packages / "maa/library.py", b"bindings")
+        self.write(self.source / self.site_packages / "other/bin/content", b"independent")
+        self.write(self.source / self.record, (
+            "maa/bin/MaaFramework.dll,sha256=example,9\r\n"
+            "maa/bin/plugins/format.json,sha256=example,6\r\n"
+            "maa/library.py,sha256=example,8\r\n"
+        ).encode())
+        for name, content in self.wheel_files.items():
+            self.write(self.source / self.site_packages / "maa/bin" / name, content)
+            self.write(self.output / "maafw" / name, content)
+        for name, value in (("working_dir", root), ("install_path", self.output)):
+            patcher = patch.object(mxu, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        platform = patch.object(mxu.sys, "platform", "win32")
+        platform.start()
+        self.addCleanup(platform.stop)
+
+    @staticmethod
+    def write(path, content):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    def test_bundles_one_native_runtime_and_preserves_python_bindings(self):
+        mxu.install_python()
+        target = self.output / "python"
+        self.assertFalse((target / self.site_packages / "maa/bin").exists())
+        self.assertTrue((self.source / self.site_packages / "maa/bin/MaaFramework.dll").is_file())
+        self.assertTrue((target / self.site_packages / "maa/library.py").is_file())
+        self.assertTrue((target / self.site_packages / "other/bin/content").is_file())
+        self.assertEqual((target / self.record).read_text("utf-8"), "maa/library.py,sha256=example,8\n")
+
+        startup = target / self.site_packages / "sitecustomize.py"
+        with patch.object(mxu.sys, "executable", str(target / "python.exe")), \
+                patch.dict(os.environ, {"MAAFW_BINARY_PATH": ""}):
+            runpy.run_path(str(startup))
+            self.assertEqual(os.environ["MAAFW_BINARY_PATH"], str(self.output / "maafw"))
+            os.environ["MAAFW_BINARY_PATH"] = "explicit-override"
+            runpy.run_path(str(startup))
+            self.assertEqual(os.environ["MAAFW_BINARY_PATH"], "explicit-override")
+
+    def test_rejects_divergent_or_missing_shared_files_before_copying_python(self):
+        file = self.output / "maafw/plugins/format.json"
+        file.write_bytes(b"other version")
+        with self.assertRaisesRegex(RuntimeError, "plugins/format.json"):
+            mxu.install_python()
+        file.unlink()
+        with self.assertRaisesRegex(RuntimeError, "plugins/format.json"):
+            mxu.install_python()
+        self.assertFalse((self.output / "python").exists())
 
 
 if __name__ == "__main__":

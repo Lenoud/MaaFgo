@@ -174,10 +174,11 @@ class ValidationTests(unittest.TestCase):
         data = battle()
         data["actions"] = [
             {"type": "skill", "svt": 0, "skill": 0, "options": {"enemyTarget": 2}},
-            {"type": "skill", "svt": 0, "skill": 0, "options": {"enemyTarget": 0}},
-            {"type": "skill", "skill": 1, "options": {"enemyTarget": 1}},
+            {"type": "skill", "svt": 0, "skill": 0, "options": {"enemyTarget": 5}},
+            {"type": "skill", "svt": 0, "skill": 1, "options": {"enemyTarget": 6}},
+            {"type": "skill", "skill": 1, "options": {"enemyTarget": 8}},
             {"type": "skill", "skill": 1},
-            {"type": "attack", "attacks": [], "options": {"enemyTarget": 2}},
+            {"type": "attack", "attacks": [], "options": {"enemyTarget": 7}},
         ]
         original = copy.deepcopy(data)
         report = validate_battle(data)
@@ -186,6 +187,9 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(data, original)
         data["actions"][0]["options"]["enemyTarget"] = True
         self.assertIn("invalid_integer", self.codes(validate_battle(data)))
+        data["actions"][0]["options"] = {"enemyTarget": 5, "playerTarget": 3}
+        issues = [issue for issue in validate_battle(data)["issues"] if issue["code"] == "invalid_integer"]
+        self.assertEqual([issue["path"] for issue in issues], ["actions[0].options.playerTarget"])
 
     def test_official_optional_fields_unknown_fields_and_three_or_five_appends_roundtrip(self):
         for appends in ([], [0, 10, 0], [0, 10, 0, 0, 0]):
@@ -216,7 +220,7 @@ class ValidationTests(unittest.TestCase):
         for modify, code in (
             (lambda d: d["actions"].append({"type": "wait", "opaque": {"a": 1}}), "unsupported_action"),
             (lambda d: d.update(delegate={"actWeightSelections": [1]}), "unsupported_delegate"),
-            (lambda d: d["actions"][0].update(options={"enemyTarget": 3}), "invalid_integer"),
+            (lambda d: d["actions"][0].update(options={"enemyTarget": 9}), "invalid_integer"),
             (lambda d: d["actions"][0].update(attacks=[{"svt": 0, "card": 0, "cardType": 5}]), "unsupported_card_color"),
             (lambda d: d["actions"][0].update(attacks=[{"svt": 0, "cardType": 1}]), "invalid_deck_index"),
             (lambda d: d["actions"].insert(0, {"type": "skill", "svt": 3, "skill": 0}), "invalid_front_slot"),
@@ -547,6 +551,7 @@ class HTTPTests(unittest.TestCase):
         for headers in ({"Origin": "https://attacker.example"}, {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}, {"Host": "attacker.example"}, {"Origin": "null"}):
             self.assertEqual(self.request("GET", "/api/session", headers=headers)[0], 403)
         self.assertEqual(self.request("GET", "/api/battles", token=False)[0], 403)
+        self.assertIs(self.request("POST", "/api/heartbeat", {})[1]["bondInventoryImport"], True)
         self.assertEqual(self.request("GET", "/api/capabilities")[1]["battleDirectory"], str(self.root / "config" / "Battle"))
 
     def test_ui_media_route_serves_manifest_files_without_exposing_neighbors(self):
@@ -676,6 +681,31 @@ class HTTPTests(unittest.TestCase):
         self.assertTrue(any(item["code"] == "conflicting_auto_card"
                             for item in rejected["error"]["details"]["issues"]))
         self.assertEqual(self.request("GET", "/api/battles/local_auto_cards.json")[1]["data"], before)
+
+    def test_any_servant_cards_save_with_unidentified_support_and_repeatable_np_slots(self):
+        data = battle()
+        data["team"]["onFieldSvts"] = [{"supportType": "friend", "starMapLevel": 1}, None, None]
+        data["actions"][0]["attacks"] = [{"anyServant": True, "isTD": False, "cardType": 2},
+                                          {"anyServant": True, "isTD": True},
+                                          {"anyServant": True, "isTD": True}]
+        before = copy.deepcopy(data)
+        name = "local_any_servant_cards.json"
+        status, saved = self.request("POST", "/api/battles", {"name": name, "data": data})
+        self.assertEqual(status, 201, saved)
+        report = saved["validation"]
+        self.assertTrue(report["valid"], report)
+        self.assertEqual((report["summary"]["cards"], report["summary"]["noblePhantasms"]), (1, 2))
+        self.assertFalse(any(item["code"] in {"preserved_field", "legacy_np_card", "unknown_deck"}
+                             for item in report["issues"]))
+        self.assertEqual(self.request("GET", f"/api/battles/{name}")[1]["data"], before)
+
+        data["actions"][0]["attacks"][0]["svt"] = 0
+        status, rejected = self.request("PUT", f"/api/battles/{name}", {
+            "data": data, "expectedHash": saved["hash"]})
+        self.assertEqual(status, 422, rejected)
+        self.assertTrue(any(item["code"] == "conflicting_any_servant_card"
+                            for item in rejected["error"]["details"]["issues"]))
+        self.assertEqual(self.request("GET", f"/api/battles/{name}")[1]["data"], before)
 
     def test_same_servant_owned_and_support_can_be_formally_saved_with_alias_identity(self):
         self.server._catalog = {"servants": [{"id": 1002000, "aliases": [1002100], "name": "芙萝拉"}]}
@@ -843,11 +873,15 @@ class HTTPTests(unittest.TestCase):
         shutil.copytree(ROOT / "agent" / "chaldea", self.root / "agent" / "chaldea", ignore=shutil.ignore_patterns("__pycache__"))
         (self.root / "agent" / "custom").mkdir()
         shutil.copy2(ROOT / "agent" / "custom" / "mfaalog.py", self.root / "agent" / "custom" / "mfaalog.py")
-        # bbc_formatter imports servant_aliases, which is inside chaldea itself.
+        # The isolated importer must preserve editor settings without importing battle.
         data = battle()
         data["unknown"] = {"deep": [0, None, "中文"]}
+        data["maaBondRotation"] = {"enabled": True, "replaceMax": True, "replaceNine": False,
+                                   "servantIds": [100500], "slots": [4], "costLimit": 118}
         encoded = "G" + base64.urlsafe_b64encode(gzip.compress(json.dumps(data, ensure_ascii=False).encode())).decode()
-        result = self.server.import_source("https://link.chaldea.center/laplace/share?data=" + encoded)
+        # A developer's PYTHONPATH may otherwise expose agent/battle to the child.
+        with patch.dict(os.environ, PYTHONPATH=""):
+            result = self.server.import_source("https://link.chaldea.center/laplace/share?data=" + encoded)
         self.assertEqual(result["data"], data)
         self.assertEqual(list(self.server.storage.battle_dir.iterdir()), [])
         self.assertEqual(Path.cwd(), ROOT)

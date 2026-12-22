@@ -30,7 +30,7 @@ class SettlementTests(unittest.TestCase):
         Tasker.set_log_dir("")
         Tasker.set_stdout_level(LoggingLevelEnum.Off)
         cls.source = {}
-        for name in ("原生自动战斗调度", "原生自动战斗", "地狱的试炼", "战斗完成", "跳过剧情", "Dummy"):
+        for name in ("原生自动战斗调度", "原生自动战斗", "地狱的试炼", "战斗完成", "跳过剧情", "剧情通用选项", "Dummy"):
             cls.source.update(json.loads((ROOT / f"assets/resource/base/pipeline/{name}.json").read_text("utf-8")))
 
     def run_scenario(self, entry, screens, *, succeeds=True, blind_limit=None,
@@ -129,6 +129,25 @@ class SettlementTests(unittest.TestCase):
         self.assertIn("跳过剧情-确认跳过", seen)
         self.assertIn("连续出击_继续", seen)
 
+    def test_forced_choice_precedes_skip_then_returns_to_settlement(self):
+        choice, skip = "跳过剧情-强制选项", "跳过剧情-点击跳过"
+        seen = self.run_scenario("结束战斗_连续出击继续", [
+            {choice, skip}, {skip}, {"跳过剧情-确认跳过"}, {"连续出击_继续"},
+        ])
+        self.assertLess(seen.index(choice), seen.index(skip))
+        self.assertIn("连续出击_继续", seen)
+        self.assertNotIn("结算推进_点击右上角_继续", seen)
+
+    def test_hidden_choice_continues_before_choice_skip_and_settlement(self):
+        advance, choice, skip = "跳过剧情-灰色继续", "跳过剧情-强制选项", "跳过剧情-点击跳过"
+        seen = self.run_scenario("结束战斗_连续出击继续", [
+            {advance, skip}, {choice, skip}, {skip}, {"跳过剧情-确认跳过"}, {"连续出击_继续"},
+        ])
+        self.assertLess(seen.index(advance), seen.index(choice))
+        self.assertLess(seen.index(choice), seen.index(skip))
+        self.assertIn("连续出击_继续", seen)
+        self.assertNotIn("结算推进_点击右上角_继续", seen)
+
     def test_unknown_screen_exhausts_blind_limit(self):
         seen = self.run_scenario("结束战斗_不回主界面", [], succeeds=False, blind_limit=3)
         self.assertEqual(seen.count("结算推进_点击右上角"), 3)
@@ -150,6 +169,15 @@ class SettlementTests(unittest.TestCase):
                 blind = [n for n in seen if n.startswith("结算推进_点击右上角")]
                 self.assertEqual(blind, [entry] if entry.startswith("结算推进_") else [])
 
+    def test_quest_detail_preempts_escape_in_every_settlement_poll(self):
+        detail, escape = "结算-已返回副本详情", "结算-活动报酬返回地图"
+        polls = [name for name, node in self.source.items() if escape in node.get("next", [])]
+        self.assertTrue(polls)
+        for entry in polls:
+            with self.subTest(entry=entry):
+                seen = self.run_scenario(entry, [{entry}, {detail, escape}])
+                self.assertEqual(seen, [entry, detail, "全局空节点"])
+
     def test_activity_escape_without_map_confirmation_fails_without_extra_input(self):
         seen = self.run_scenario("结束战斗_不回主界面", [
             {"结算-活动报酬返回地图"},
@@ -170,7 +198,7 @@ class SettlementTests(unittest.TestCase):
                 seen = self.run_scenario(entry, [
                     {entry},
                     {"结算-奖励详情返回", "剧情奖励-礼装详情关闭",
-                     "结算-活动报酬返回地图"},
+                     "结算-已返回副本详情", "结算-活动报酬返回地图"},
                     {"结算-奖励详情返回"},
                     {terminal},
                 ])

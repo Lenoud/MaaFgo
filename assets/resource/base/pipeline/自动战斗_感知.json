@@ -1,4 +1,16 @@
 {
+    "战斗-出卡后下载重试": {
+        "doc": "原生自动战斗通用出卡后轮询专用；参考进本-断网重连，复用右侧重试按钮模板及日服OCR区域，不点左侧退出。仅识别并点击按钮，下一回合/胜利/失败仍由runtime重新截图确认；不重发指令卡、不重置动画等待总时限、不使用画面冻结检测。2026-11-18国服资源下载失败截图中按钮位于右下[700,510,300,110]附近。",
+        "recognition": {
+            "type": "And",
+            "param": {"all_of": ["进本-断网重连"]}
+        },
+        "action": {"type": "Click"},
+        "post_delay": 1000,
+        "timeout": 1000,
+        "next": [],
+        "on_error": []
+    },
     "战斗_主界面": {
         "recognition": {
             "type": "TemplateMatch",
@@ -14,8 +26,64 @@
             }
         }
     },
+    "战斗_当前轮次": {
+        "doc": "额外回合只读国服战斗场次和日服 BATTLE 的首行数字。感知层按需切换 ROI，优先接受完整场次。仅在各区域都未读到合法分数时，才将 212 这类三位数中间的 1 视为斜杠。",
+        "recognition": {
+            "type": "OCR",
+            "param": {
+                "roi": [878, 11, 60, 26],
+                "only_rec": true,
+                "expected": "[/／]|^[1-9１-９][1１][1-9１-９]$",
+                "threshold": 0.80
+            }
+        }
+    },
+    "战斗_轮次重拍等待": {
+        "doc": "同帧多个区域均无法确认场次时，短暂等待后重拍一次，复核操作界面再读场次，不点击。",
+        "action": {"type": "DoNothing"},
+        "post_delay": 200,
+        "next": []
+    },
+    "战斗_御主换人后等待主界面": {
+        "doc": "只在发送御主换人确认后进入。先等换人界面的特征消失，再加速和确认主界面。换人界面底下仍可能看到作战按钮。",
+        "action": {"type": "DoNothing"},
+        "pre_delay": 0,
+        "post_delay": 150,
+        "timeout": 8000,
+        "next": ["战斗_换人界面关闭后加速"],
+        "on_error": []
+    },
+    "战斗_换人界面关闭后加速": {
+        "doc": "换人界面的底部更替按钮和右上角关闭按钮均已消失时才点击加速，避免提前点掉换人界面。之后复用战斗_换人后主界面。",
+        "recognition": {
+            "type": "Or",
+            "param": {
+                "any_of": ["战斗_换人界面关闭按钮", "战斗_换人界面"]
+            }
+        },
+        "inverse": true,
+        "action": {"type": "Click", "param": {"target": [1240, 20]}},
+        "pre_delay": 0,
+        "repeat": 2,
+        "repeat_delay": 50,
+        "post_delay": 3000,
+        "timeout": 20000,
+        "next": ["战斗_换人后主界面"],
+        "on_error": []
+    },
+    "战斗_换人界面关闭按钮": {
+        "doc": "换人子屏右上角菱形关闭按钮。模板取自日服实拍，补足战斗_换人界面在退场过渡时底部按钮暂不可见的情况。",
+        "recognition": {
+            "type": "TemplateMatch",
+            "param": {
+                "roi": [1188, 102, 69, 67],
+                "template": "battle/skill/御主换人关闭.png",
+                "threshold": 0.80
+            }
+        }
+    },
     "战斗_换人后等待主界面": {
-        "doc": "由runtime在换人或候补入场后调用：固定等待3秒过渡，再由next在8秒内识别主界面；不点击，不更新阵容，不做画面冻结检测。",
+        "doc": "用于自然退场后的候补入场，固定等待3秒过渡，再由next在8秒内识别主界面；界面检查不发送点击。",
         "action": {
             "type": "DoNothing"
         },
@@ -408,6 +476,29 @@
             }
         }
     },
+    "战斗_指令卡_暴击星": {
+        "doc": "从下排面卡的金色星形徽标定位暴击率。国服 MaaMCP 连拍中徽标随卡片上下移动，感知层按槽位限定搜索范围，再用命中的星形定位「战斗_指令卡_暴击率」；国日服 0% 的卡没有徽标。",
+        "recognition": {
+            "type": "TemplateMatch",
+            "param": {
+                "roi": [21, 329, 61, 102],
+                "template": "battle/card_state/crit_star.png",
+                "threshold": 0.60
+            }
+        }
+    },
+    "战斗_指令卡_暴击率": {
+        "doc": "在金色星形徽标右侧读取已结算的银白色百分比。感知层用「战斗_指令卡_暴击星」的命中位置覆盖本节点 ROI，并排除刚展开选卡界面时滚动的金色数字。",
+        "recognition": {
+            "type": "OCR",
+            "param": {
+                "roi": [67, 348, 106, 47],
+                "only_rec": true,
+                "expected": "^(?:[1-9]0|100)%$",
+                "threshold": 0.80
+            }
+        }
+    },
     "战斗_失败": {
         "doc": "同时覆盖常规全灭页面与地狱试炼不可续关的战斗结束弹窗。试炼分支必须同时命中失败标题和劝退正文，仅识别，不关闭或重试。",
         "recognition": {
@@ -531,23 +622,13 @@
         }
     },
     "战斗_换人界面": {
+        "doc": "只匹配底部「入れ替え実行」按钮文字，国服在同名节点中改用「进行更替」。灰色和亮起的按钮都表示换人界面仍在，不判断能否点击。退出检查见战斗_换人界面关闭后加速。",
         "recognition": {
-            "type": "OCR",
+            "type": "TemplateMatch",
             "param": {
-                "roi": [
-                    101,
-                    119,
-                    1070,
-                    79
-                ],
-                "expected": [
-                    "请从首发成员和候补成员中",
-                    "スターティングメンバー、サブメンバーから、入れ替えたいサーヴァントをそれぞれ1騎ずつ選んでください",
-                    "入れ替えたいサーヴァント",
-                    "入れ替えたい",
-                    "スターティングメンバー、サブメンバーから",
-                    "1騎ずつ選んでください"
-                ]
+                "roi": [530, 584, 220, 82],
+                "template": "battle/skill/御主换人实行.png",
+                "threshold": 0.85
             }
         }
     },
@@ -566,27 +647,20 @@
         }
     },
     "战斗_敌人1_选中": {
+        "doc": "职阶框上尖与左尖须同时出现亮蓝描边。术阶冠位钻研战实测，未选中的冠位图标内部本身有蓝色，右侧目标集中另有红框。敌人2、3的选中节点复用同一判据。",
         "recognition": {
-            "type": "ColorMatch",
+            "type": "And",
             "param": {
-                "roi": [
-                    0,
-                    0,
-                    90,
-                    95
-                ],
-                "method": 40,
-                "lower": [
-                    95,
-                    80,
-                    80
-                ],
-                "upper": [
-                    115,
-                    255,
-                    255
-                ],
-                "count": 100
+                "all_of": [
+                    {"recognition": {"type": "ColorMatch", "param": {
+                        "roi": [24, 0, 40, 17], "method": 40,
+                        "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+                    }}},
+                    {"recognition": {"type": "ColorMatch", "param": {
+                        "roi": [0, 29, 21, 29], "method": 40,
+                        "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+                    }}}
+                ]
             }
         }
     },
@@ -606,26 +680,18 @@
     },
     "战斗_敌人2_选中": {
         "recognition": {
-            "type": "ColorMatch",
+            "type": "And",
             "param": {
-                "roi": [
-                    245,
-                    0,
-                    100,
-                    95
-                ],
-                "method": 40,
-                "lower": [
-                    95,
-                    80,
-                    80
-                ],
-                "upper": [
-                    115,
-                    255,
-                    255
-                ],
-                "count": 100
+                "all_of": [
+                    {"recognition": {"type": "ColorMatch", "param": {
+                        "roi": [274, 0, 40, 17], "method": 40,
+                        "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+                    }}},
+                    {"recognition": {"type": "ColorMatch", "param": {
+                        "roi": [245, 29, 26, 29], "method": 40,
+                        "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+                    }}}
+                ]
             }
         }
     },
@@ -645,28 +711,181 @@
     },
     "战斗_敌人3_选中": {
         "recognition": {
-            "type": "ColorMatch",
+            "type": "And",
             "param": {
-                "roi": [
-                    495,
-                    0,
-                    100,
-                    95
-                ],
-                "method": 40,
-                "lower": [
-                    95,
-                    80,
-                    80
-                ],
-                "upper": [
-                    115,
-                    255,
-                    255
-                ],
-                "count": 100
+                "all_of": [
+                    {"recognition": {"type": "ColorMatch", "param": {
+                        "roi": [524, 0, 40, 17], "method": 40,
+                        "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+                    }}},
+                    {"recognition": {"type": "ColorMatch", "param": {
+                        "roi": [495, 29, 26, 29], "method": 40,
+                        "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+                    }}}
+                ]
             }
         }
+    },
+    "战斗_双排敌人血条_下排": {
+        "doc": "日服「粉骨砕骨」下排 1~3 槽。只匹配血条右端固定边框，保留各槽位 ±5 像素容差，选中态另查。",
+        "recognition": {"type": "TemplateMatch", "param": {
+            "roi": [178, 120, 424, 26], "template": "battle/敌人血条右端.png", "threshold": 0.82
+        }}
+    },
+    "战斗_双排敌人血条_上排": {
+        "doc": "上排 4~6 槽向右错开半格。感知层合并同帧上下两排全部命中框。",
+        "recognition": {"type": "TemplateMatch", "param": {
+            "roi": [278, 21, 424, 26], "template": "battle/敌人血条右端.png", "threshold": 0.82
+        }}
+    },
+    "战斗_双排敌人1_选中": {
+        "doc": "参照「战斗_敌人1_选中」，同时识别职阶框上尖和左尖的亮蓝色描边。双排职阶框更小，使用各位置单独标定的区域。",
+        "recognition": {"type": "And", "param": {"all_of": [
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [31, 100, 23, 14], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}},
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [4, 120, 17, 22], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}}
+        ]}}
+    },
+    "战斗_双排敌人2_选中": {
+        "recognition": {"type": "And", "param": {"all_of": [
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [231, 100, 23, 14], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}},
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [204, 120, 17, 22], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}}
+        ]}}
+    },
+    "战斗_双排敌人3_选中": {
+        "recognition": {"type": "And", "param": {"all_of": [
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [431, 100, 23, 14], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}},
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [404, 120, 17, 22], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}}
+        ]}}
+    },
+    "战斗_双排敌人4_选中": {
+        "recognition": {"type": "And", "param": {"all_of": [
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [131, 1, 23, 14], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}},
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [104, 21, 17, 22], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}}
+        ]}}
+    },
+    "战斗_双排敌人5_选中": {
+        "recognition": {"type": "And", "param": {"all_of": [
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [331, 1, 23, 14], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}},
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [304, 21, 17, 22], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}}
+        ]}}
+    },
+    "战斗_双排敌人6_选中": {
+        "recognition": {"type": "And", "param": {"all_of": [
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [531, 1, 23, 14], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}},
+            {"recognition": {"type": "ColorMatch", "param": {
+                "roi": [504, 21, 17, 22], "method": 40,
+                "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 45
+            }}}
+        ]}}
+    },
+    "战斗_双排选择敌人1": {
+        "action": {"type": "Click", "param": {"target": [42, 130, 1, 1]}},
+        "post_delay": 0
+    },
+    "战斗_双排选择敌人2": {
+        "action": {"type": "Click", "param": {"target": [242, 130, 1, 1]}},
+        "post_delay": 0
+    },
+    "战斗_双排选择敌人3": {
+        "action": {"type": "Click", "param": {"target": [442, 130, 1, 1]}},
+        "post_delay": 0
+    },
+    "战斗_双排选择敌人4": {
+        "action": {"type": "Click", "param": {"target": [142, 31, 1, 1]}},
+        "post_delay": 0
+    },
+    "战斗_双排选择敌人5": {
+        "action": {"type": "Click", "param": {"target": [342, 31, 1, 1]}},
+        "post_delay": 0
+    },
+    "战斗_双排选择敌人6": {
+        "action": {"type": "Click", "param": {"target": [542, 31, 1, 1]}},
+        "post_delay": 0
+    },
+    "战斗_奥尔加玛丽职阶": {
+        "recognition": {"type": "TemplateMatch", "param": {
+            "roi": [15, 20, 51, 50], "template": "battle/奥尔加玛丽职阶.png", "threshold": 0.85
+        }}
+    },
+    "战斗_奥尔加玛丽本体": {
+        "recognition": {"type": "TemplateMatch", "param": {
+            "roi": [693, 33, 18, 23], "template": "battle/奥尔加玛丽血条右端.png", "threshold": 0.82
+        }}
+    },
+    "战斗_奥尔加玛丽本体_选中": {
+        "doc": "本体的选中标记在职阶框上尖，左尖易受蓝色背景干扰。",
+        "recognition": {"type": "ColorMatch", "param": {
+            "roi": [28, 1, 26, 16], "method": 40,
+            "lower": [95, 115, 190], "upper": [115, 255, 255], "count": 100
+        }}
+    },
+    "战斗_选择奥尔加玛丽本体": {
+        "action": {"type": "Click", "param": {"target": [327, 45, 1, 1]}},
+        "post_delay": 0
+    },
+    "战斗_奥尔加玛丽角L": {
+        "doc": "日服戴冠战 EX1 地属性实测。按敌方名称，グランホーンL 在画面右侧，グランホーンR 在左侧。分别识别各自血条右端固定边框，选中时血条左端出现蓝色菱形。",
+        "recognition": {"type": "TemplateMatch", "param": {
+            "roi": [723, 134, 18, 23], "template": "battle/奥尔加玛丽血条右端.png", "threshold": 0.82
+        }}
+    },
+    "战斗_奥尔加玛丽角R": {
+        "recognition": {"type": "TemplateMatch", "param": {
+            "roi": [169, 134, 18, 23], "template": "battle/奥尔加玛丽血条右端.png", "threshold": 0.82
+        }}
+    },
+    "战斗_奥尔加玛丽角L_选中": {
+        "recognition": {"type": "ColorMatch", "param": {
+            "roi": [565, 138, 16, 16], "method": 40,
+            "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 170
+        }}
+    },
+    "战斗_奥尔加玛丽角R_选中": {
+        "recognition": {"type": "ColorMatch", "param": {
+            "roi": [11, 138, 16, 16], "method": 40,
+            "lower": [95, 80, 190], "upper": [115, 255, 255], "count": 170
+        }}
+    },
+    "战斗_选择奥尔加玛丽角L": {
+        "action": {"type": "Click", "param": {"target": [654, 146, 1, 1]}},
+        "post_delay": 0
+    },
+    "战斗_选择奥尔加玛丽角R": {
+        "action": {"type": "Click", "param": {"target": [105, 147, 1, 1]}},
+        "post_delay": 0
     },
     "战斗_未知弹窗": {},
     "战斗_胜利": {
@@ -678,46 +897,34 @@
             }
         }
     },
+    "战斗_任务完成": {
+        "doc": "幕间/主线完成最后一战后直接显示整屏“任务完成／获得报酬”，没有“下一步”按钮，只在底部显示触屏提示。2026-11-20国服幕间实拍：底部“请点击游戏界面”OCR 1.000；当时战斗循环只轮询主界面/胜利/失败，持续约130秒后退回原生自动战斗失败。本节点只负责让感知按胜利交回调度，推进动作仍由各任务的结算节点执行。",
+        "recognition": {"type": "OCR", "param": {
+            "roi": [450, 615, 380, 90], "expected": ["请点击游戏界面", "画面をタッチしてください"], "threshold": 0.8
+        }}
+    },
     "战斗_战后RESULT": {
         "recognition": {"type": "TemplateMatch", "param": {
             "template": "battle/bond/战后结果标题.png",
-            "roi": [450, 0, 400, 120], "threshold": 0.8
+            "roi": [462, 8, 356, 100], "threshold": 0.8
         }}
     },
     "战斗_战利品弹窗": {
-        "doc": "正常结算顺序为羁绊→经验→战利品。仅标题和下一步同时命中才确认已到战利品页；胜利交接若尚未检查羁绊应保留现场停止，不得推进后等待已过去的羁绊页。",
-        "recognition": {"type": "And", "param": {
-            "all_of": ["战斗_战利品标题", "战斗_战利品下一步"], "box_index": 1
-        }}
-    },
-    "战斗_战利品标题": {
-        "recognition": {"type": "OCR", "param": {
-            "roi": [90, 20, 390, 65],
-            "expected": ["获得.*战利品", "獲得した戦利品"], "threshold": 0.8
+        "doc": "羁绊检查和胜利判断共用此入口。右下角的下一步首次命中即确认已过羁绊页，无需识别战利品标题。按钮只证明结算阶段，羁绊漏检仍按原规则处理。",
+        "recognition": {"type": "Or", "param": {
+            "any_of": ["战斗_战利品下一步"]
         }}
     },
     "战斗_战利品下一步": {
         "recognition": {"type": "TemplateMatch", "param": {
-            "template": "battle/下一步.png", "roi": [900, 570, 380, 150], "threshold": 0.8
+            "template": "battle/下一步.png", "roi": [985, 580, 245, 120], "threshold": 0.8
         }}
     },
     "战斗_经验结算页": {
-        "doc": "RESULT不代表当前仍在羁绊页。正常羁绊页在经验页之前；同时确认RESULT、获得EXP标题和触屏提示时，若未完成羁绊检查，应保留现场停止，不点击尝试补查。魔术礼装的LEVEL MAX不能当作羁绊MAX。",
-        "recognition": {"type": "And", "param": {
-            "all_of": ["战斗_战后RESULT", "战斗_经验结算标题", "战斗_经验结算触屏提示"]
-        }}
-    },
-    "战斗_经验结算标题": {
-        "recognition": {"type": "OCR", "param": {
-            "roi": [640, 165, 300, 80],
-            "expected": ["獲得EXP", "获得EXP", "获得经验"], "threshold": 0.8
-        }}
-    },
-    "战斗_经验结算触屏提示": {
-        "doc": "发光日文在现场OCR中可能将画面识别为画面面、タ识别为ダ；仅容忍这些提示词形差异，仍须与RESULT和EXP标题同时成立，仅定位漏检终点，不驱动点击。",
-        "recognition": {"type": "OCR", "param": {
-            "roi": [350, 610, 580, 80],
-            "expected": ["画面.*[タダ]ッチしてください", "点击.*画面", "点击.*屏幕", "触摸.*画面"], "threshold": 0.8
+        "doc": "匹配经验面板内的黄色双箭头和“获得经验值”或“獲得EXP”，国服用 cn 同名模板。顶部结果标题可能被每日任务通知遮挡。主线-结算界面沿用此处命中框点击继续。",
+        "recognition": {"type": "TemplateMatch", "param": {
+            "template": "battle/bond/战后经验标题.png",
+            "roi": [640, 172, 210, 66], "threshold": 0.9
         }}
     },
     "战斗_选卡场景": {

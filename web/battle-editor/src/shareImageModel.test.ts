@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {SHARE_IMAGE_MAX_ACTIONS,SHARE_IMAGE_MAX_TEXT,shareImageModel} from './shareImageModel';
+import {shareImagePreview} from './screenshotImportModel';
 import type {Catalog,Json} from './model';
 import type {CardPreviewConfig} from './npCardRequest';
 
@@ -29,6 +30,28 @@ test('share projection keeps zero turns distinct from an explicit empty attack',
  assert.deepEqual(data.team,original.team);assert.deepEqual(data.actions,[{type:'attack',attacks:[]}]);
 });
 
+test('extra turns keep their own roster and numbering in share images and import summaries',()=>{
+ const data=team(),np={type:'attack',attacks:[{isTD:true,svt:0}]};
+ data.actions=[
+  {type:'attack',attacks:[],maaExtraTurns:[
+   {actions:[{type:'skill',svt:null,skill:2},{type:'attack',attacks:[]}],delegate:{replaceMemberIndexes:[[0,0]]}},
+   {actions:[np]},
+  ]},
+  np,
+ ];
+ const before=structuredClone(data),view=shareImageModel(data,catalog),preview=shareImagePreview(data,catalog);
+ assert.deepEqual(view.turns.map(t=>[t.number,t.extra]),[[1,undefined],[1,1],[1,2],[2,undefined]]);
+ assert.equal(view.actions,5);
+ const child=view.turns[2].actions[0],next=view.turns[3].actions[0];
+ assert.equal(child.kind,'attack');assert.equal(next.kind,'attack');
+ assert.equal(child.cards[0].person?.name,'候补乙');
+ assert.equal(next.cards[0].person?.name,'前排甲');
+ assert.deepEqual([preview.turns,preview.extraTurns,preview.skills,preview.cards],[2,2,1,2]);
+ assert.deepEqual(data,before);
+ data.actions[0].maaExtraTurns=Array.from({length:SHARE_IMAGE_MAX_ACTIONS},()=>({actions:[np]}));
+ assert.throws(()=>shareImageModel(data,catalog),/超过 .* 条动作/);
+});
+
 test('share skill rows include their own special choice after ordinary skills and an order change',()=>{
  const withChoices:Catalog={...catalog,specialSkillChoices:{schemaVersion:1,groups:[
   {id:'test-np-color',servantIds:[100],skillNumbers:[2],field:'tdTypeChanges',defaultValue:1,options:[{value:1,label:'Arts 宝具'},{value:2,label:'Buster 宝具'},{value:3,label:'Quick 宝具'}]},
@@ -51,8 +74,27 @@ test('share rows resolve aliases and use the roster at the exact action point af
  assert.equal(view.mystic.skills[2].name,'换人');
  assert.equal(rows[0].kind,'skill');assert.equal(rows[0].actor.name,'前排甲');assert.equal(rows[0].target?.name,'前排甲');
  assert.equal(rows[1].kind,'swap');assert.deepEqual(rows[1].swap?.map(p=>p.name),['前排甲','候补乙']);
- assert.equal(rows[2].kind,'skill');assert.equal(rows[2].actor.name,'候补乙');assert.equal(rows[2].name,'乙技能二');assert.equal(rows[2].level,'Lv.7');assert.equal(rows[2].target?.name,'候补乙');assert.equal(rows[2].enemy,'敌方 1 · 左侧');
+ assert.equal(rows[2].kind,'skill');assert.equal(rows[2].actor.name,'候补乙');assert.equal(rows[2].name,'乙技能二');assert.equal(rows[2].level,'Lv.7');assert.equal(rows[2].target?.name,'候补乙');assert.equal(rows[2].enemy,'第二排左');
  assert.equal(rows[3].kind,'attack');if(rows[3].kind==='attack'){assert.equal(rows[3].cards[0].name,'乙强化宝具');assert.match(rows[3].cards[0].image!,/svtId=200.*tdId=202/);}
+ assert.deepEqual(data,before);
+});
+
+test('sparse Chaldea actions display the executing servant and game position without rewriting the share',()=>{
+ const data:Json={minBuild:933,appBuild:992,team:{
+  onFieldSvts:[null,{svtId:100},{svtId:200}],backupSvts:[null,null,null],
+ },actions:[
+  {type:'skill',svt:1,skill:1,options:{playerTarget:0}},
+  {type:'skill',svt:0,skill:0,options:{playerTarget:2}},
+  {type:'attack',attacks:[{isTD:true,svt:1,card:-1},{svt:0,card:0,cardType:2}]},
+ ]};
+ const before=structuredClone(data),view=shareImageModel(data,catalog,{cardPreviewConfig:config});
+ const [skill,fallback,attack]=view.turns[0].actions;
+ if(skill.kind!=='skill'||fallback.kind!=='skill'||attack.kind!=='attack')throw new Error('expected two skills and an attack');
+ assert.equal(view.members[0].name,'不要求此位置');
+ assert.deepEqual([skill.actor.position,skill.actor.name,skill.name],['前排 3','候补乙','乙技能二']);
+ assert.deepEqual([skill.target?.position,skill.target?.name],['前排 2','前排甲']);
+ assert.deepEqual([fallback.target?.position,fallback.target?.name],['前排 2','前排甲']);
+ assert.deepEqual(attack.cards.slice(0,2).map(card=>[card.person?.position,card.name]),[['前排 3','乙宝具'],['前排 2','前排甲']]);
  assert.deepEqual(data,before);
 });
 
@@ -61,8 +103,43 @@ test('share attack sequence retains an automatic hole before NP and precise colo
  const row=shareImageModel(data,catalog,{cardPreviewConfig:config}).turns[0].actions[0];
  assert.equal(row.kind,'attack');if(row.kind!=='attack')throw new Error('expected attack');
  assert.deepEqual(row.cards.map(card=>[card.automatic,card.label]),[[true,'默认普通卡'],[false,'宝具 NP'],[false,'Buster · 红卡']]);
- assert.equal(row.cards[2].deckLabel,'牌组第 2 张');assert.match(row.cards[2].image!,/color=buster/);assert.equal(row.enemy,'敌方 3 · 右侧');
+ assert.equal(row.cards[2].deckLabel,'牌组第 2 张');assert.match(row.cards[2].image!,/color=buster/);assert.equal(row.enemy,'第二排右');
  assert.equal(data.actions[0].attacks.length,3);
+});
+
+test('share rows show both enemy rows without renumbering Chaldea actions',()=>{
+ const data=team();
+ const targets=[5,4,3,2,1,0,6,7,8];
+ data.actions=targets.flatMap(enemyTarget=>[
+  {type:'skill',svt:null,skill:0,options:{enemyTarget}},
+  {type:'attack',attacks:[],options:{enemyTarget}},
+ ]);
+ const before=structuredClone(data);
+ const rows=shareImageModel(data,catalog).turns.map(turn=>turn.actions.map(action=>action.enemy));
+ assert.deepEqual(rows,[
+  ['第一排左','第一排左'],['第一排中','第一排中'],['第一排右','第一排右'],
+  ['第二排左','第二排左'],['第二排中','第二排中'],['第二排右','第二排右'],
+  ['奥尔加玛丽角L','奥尔加玛丽角L'],['奥尔加玛丽角R','奥尔加玛丽角R'],
+  ['奥尔加玛丽本体','奥尔加玛丽本体'],
+ ]);
+ assert.deepEqual(data,before);
+});
+
+test('share attack sequence displays any-servant color and NP without requiring an actor',()=>{
+ const data=team();data.actions=[{type:'attack',attacks:[{anyServant:true,isTD:false,cardType:3},{isAuto:true},{anyServant:true,isTD:true}]}];
+ const before=structuredClone(data),view=shareImageModel(data,catalog,{cardPreviewConfig:config}),row=view.turns[0].actions[0];
+ if(row.kind!=='attack')throw new Error('expected attack');
+ assert.deepEqual(row.cards.map(card=>[card.automatic,card.anyServant,card.label,card.color]),[[false,true,'Quick · 绿卡','quick'],[true,undefined,'默认普通卡',null],[false,true,'宝具 NP',null]]);
+ for(const card of [row.cards[0],row.cards[2]]){
+  assert.equal(card.name,'任意从者');assert.equal(card.person,undefined);assert.equal(card.deckLabel,'');
+ }
+ assert.match(row.cards[0].image!,/any-servant\/jp-quick\.png$/);
+ assert.match(row.cards[2].image!,/any-servant\/np\.png$/);
+ const cn=shareImageModel(data,catalog,{region:'CN',cardPreviewConfig:config}).turns[0].actions[0];
+ if(cn.kind!=='attack')throw new Error('expected attack');
+ assert.match(cn.cards[0].image!,/any-servant\/cn-quick\.png$/);
+ assert.equal(cn.cards[2].image,row.cards[2].image);
+ assert.deepEqual(view.notices,[]);assert.deepEqual(data,before);
 });
 
 test('unspecified support and legacy CE restrictions are readable without inventing servant attributes',()=>{
@@ -131,13 +208,13 @@ test('share formation presents same-slot alternatives as OR while keeping grand 
  assert.deepEqual(data,before);
 });
 
-test('grand bond effects render without choosing a CE and never expose imported bond CE artwork',()=>{
+test('explicit grand bond effects render without choosing a CE and empty markers stay out of the share',()=>{
  for(const [effect,label] of [[true,'NP 50% 替换效果'],[false,'原始效果'],[undefined,'不限制']] as const){
   for(const legacyEquip of [undefined,{id:1,lv:100,limitBreak:true,future:{keep:['原卡面']}}]){
    const data=team();data.team.onFieldSvts[0]={supportType:'friend',grandSvt:true,classBoardData:{future:null,...(effect===undefined?{}:{grandBondEquipSkillChange:effect})},...(legacyEquip?{equip2:legacyEquip}:{})};
    const before=structuredClone(data),equips=shareImageModel(data,catalog).members[0].equips;
-   assert.deepEqual(equips,[{kind:'bond-effect',label:'羁绊礼装',name:'羁绊礼装',details:label}]);
-   assert.equal(Object.hasOwn(equips[0],'image'),false);assert.equal(Object.hasOwn(equips[0],'id'),false);
+   assert.deepEqual(equips,effect===undefined?[]:[{kind:'bond-effect',label:'羁绊礼装',name:'羁绊礼装',details:label}]);
+   assert.ok(equips.every(equip=>!Object.hasOwn(equip,'image')&&!Object.hasOwn(equip,'id')));
    assert.deepEqual(data,before);
   }
  }

@@ -28,6 +28,25 @@ def pipeline_nodes():
 
 
 class NativeTeapotOptionTests(unittest.TestCase):
+    def test_refill_story_and_teapot_are_adjacent_in_native_tasks(self):
+        skip = "原生自动战斗跳过剧情"
+        for name in ("原生自动战斗", "自动幕间副本", "挑战强化本", "自动主线物语"):
+            with self.subTest(task=name):
+                keys = read(f"assets/tasks/{name}.json")["task"][0]["option"]
+                expected = ["吃苹果", OPTION] if name == "自动主线物语" else ["吃苹果", skip, OPTION]
+                start = keys.index("吃苹果")
+                self.assertEqual(keys[start:start + len(expected)], expected)
+        for name, selector in (("自动推主线", "主线-战斗方式"), ("自动清free本", "Free-战斗方式")):
+            with self.subTest(task=name):
+                task = read(f"assets/tasks/{name}.json")["task"][0]["option"]
+                self.assertIn(selector, task)
+                self.assertNotIn("吃苹果", task)
+                cases = read(f"assets/options/{name}.json")["option"][selector]["cases"]
+                modes = {case["name"]: case["option"] for case in cases}
+                self.assertEqual(modes["native"][:2], ["吃苹果", OPTION])
+                for mode in ("native", "bbc"):
+                    self.assertEqual(modes[mode].count("吃苹果"), 1)
+
     def test_empty_item_bar_detection_is_shared_without_trial_switches(self):
         nodes = pipeline_nodes()
         self.assertEqual(nodes[CONFIG]["attach"], {"use_teapot": False})
@@ -39,20 +58,25 @@ class NativeTeapotOptionTests(unittest.TestCase):
                     self.assertNotIn("trial_no_auto_items", attach)
                     self.assertNotIn("native_battle_trial_profile", attach)
         trial = read("assets/tasks/地狱的试炼.json")["task"][0]["pipeline_override"]
-        self.assertEqual(trial["原生自动战斗入口"]["attach"]["native_battle_trial_profile"], "hellish_202611")
+        self.assertEqual(trial[CONFIG]["attach"], {"use_teapot": "skip"})
+        for node in (CHECK, FALLBACK_CHECK):
+            self.assertEqual(trial[node], {"pre_delay": 0, "post_delay": 0})
         self.assertIs(trial["执行自动编队"]["attach"]["trial_grand_slot_repair"], True)
 
-    def test_default_off_changes_configuration_without_disabling_detection(self):
+    def test_task_option_defaults_to_skipping_teapot_detection(self):
         option = read(f"assets/options/{OPTION}.json")["option"][OPTION]
         self.assertEqual(option["type"], "select")
         self.assertEqual(option["label"], "是否使用茶壶")
-        self.assertEqual(option["default_case"], "No")
+        self.assertEqual(option["default_case"], "Skip")
         cases = {case["name"]: case for case in option["cases"]}
         self.assertEqual([case["label"] for case in option["cases"]], ["使用", "不使用", "不检测"])
         self.assertEqual(set(cases), {"No", "Yes", "Skip"})
         for name, expected in (("No", False), ("Yes", True), ("Skip", "skip")):
+            delay = 0 if name == "Skip" else 200
             self.assertEqual(cases[name]["pipeline_override"], {
                 CONFIG: {"attach": {"use_teapot": expected}},
+                CHECK: {"pre_delay": delay, "post_delay": delay},
+                FALLBACK_CHECK: {"pre_delay": delay, "post_delay": delay},
             })
         nodes = pipeline_nodes()
         self.assertIs(nodes[CONFIG]["attach"]["use_teapot"], False)
@@ -80,10 +104,11 @@ class NativeTeapotOptionTests(unittest.TestCase):
         self.assertTrue({"battle_mode", "主线-战斗方式", "Free-战斗方式"} <= found)
 
     def test_native_only_tasks_expose_teapot_without_chaldea_dependency(self):
-        for path in ("assets/tasks/原生自动战斗.json", "assets/tasks/地狱的试炼.json"):
-            for task in read(path)["task"]:
-                with self.subTest(task=task["name"]):
-                    self.assertEqual(task["option"].count(OPTION), 1)
+        for task in read("assets/tasks/原生自动战斗.json")["task"]:
+            self.assertEqual(task["option"].count(OPTION), 1)
+        stages = read("assets/options/地狱的试炼.json")["option"]["地狱的试炼-关卡"]["cases"]
+        custom = next(c for c in stages if c["name"] == "current")
+        self.assertEqual(custom["option"].count(OPTION), 1)
         chaldea = read("assets/options/Chaldea导入手动输入.json")["option"]
         for case in chaldea["原生自动战斗使用Chaldea队伍"]["cases"]:
             self.assertNotIn(OPTION, case.get("option", []))
@@ -98,10 +123,10 @@ class NativeTeapotOptionTests(unittest.TestCase):
         self.assertEqual(native[CHECK]["next"], ["编队身份-采集"])
         self.assertEqual(pipeline_nodes()["编队身份-采集"]["next"], ["进本-实际点击队伍确认"])
 
-    def test_support_fallback_still_checks_teapot_without_capturing_identities(self):
+    def test_support_fallback_checks_teapot_then_captures_formation(self):
         native = session_override("teapot-routing-test")
         self.assertEqual(native["进本-助战兜底跳过编队"]["next"], [FALLBACK_CHECK])
-        self.assertEqual(native[FALLBACK_CHECK]["next"], ["进本-实际点击队伍确认"])
+        self.assertEqual(native[FALLBACK_CHECK]["next"], ["编队身份-采集"])
 
     def test_shared_bbc_pipeline_keeps_its_original_direct_start_path(self):
         nodes = pipeline_nodes()

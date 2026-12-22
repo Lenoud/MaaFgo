@@ -11,7 +11,7 @@ if os.path.exists(CUSTOM_PATH) and CUSTOM_PATH not in sys.path:
 
 # ================= 2. 导入核心模块 =================
 from maa.agent.agent_server import AgentServer
-from maa.toolkit import Toolkit
+from maa.tasker import Tasker
 
 # 导入自定义 Action (从 custom 目录)
 import mfaalog
@@ -23,7 +23,6 @@ if sys.platform == "win32" and not IS_ANDROID:
     import bbc_action
     import bbc_start
     import bbc_stop
-    import bbc_stop_listener
     import chaldea_import_action
     import bbc_to_chaldea_action
     import battle_editor_action
@@ -33,6 +32,7 @@ import ticket_summon_action
 import formation_action
 import teapot_action
 import bond_completion_action
+import bond_rotation_action
 import current_bond_completion_action
 import inventory_scan_action
 import servant_up_action
@@ -41,14 +41,21 @@ import ocr_logger
 import support_action
 import auto_battle_action
 import auto_battle_repeat_action
+import apple_refill_action
+import event_entry_action
+import finale_recognition
 import bond_stop_action
 import main_story_recognition
 import main_story_action
+import main_interlude_action
 import interlude_recognition
 import interlude_action
+import strengthening_recognition
+import strengthening_action
 import free_quest_recognition
 import free_quest_action
 import ap_action
+import ordeal_call_action
 
 
 def main():
@@ -58,8 +65,8 @@ def main():
         os.chdir(project_root_dir)
         mfaalog.debug(f"[Agent] Working directory changed to: {project_root_dir}")
 
-    # 初始化 MaaToolkit 选项
-    Toolkit.init_option("./")
+    # AgentServer 只需设置日志目录。
+    Tasker.set_log_dir("debug")
 
     if len(sys.argv) < 2:
         mfaalog.error("Agent 启动缺少连接参数，无法连接客户端。请从 MaaFGO 客户端启动任务，不要直接运行 agent/main.py。")

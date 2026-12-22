@@ -3,7 +3,7 @@
     "主线-是否自动使用灵脉石": {
       "type": "switch",
       "label": "是否自动使用灵脉石",
-      "description": "战败后使用灵脉石续战，每关最多3次。无道具时可按“灵脉石不足时退出重进”设置处理；识别不确定时停止。续战改用默认战斗逻辑，不使用令咒或圣晶石。",
+      "description": "战败后使用灵脉石续战，每关最多3次",
       "default_case": "No",
       "cases": [
         {"name": "No", "label": "关闭", "pipeline_override": {"主线-配置": {"attach": {"use_spirit_stone": false}}}},
@@ -13,7 +13,6 @@
     "主线-自动处理编队限制": {
       "type": "switch",
       "label": "自动处理编队限制情况",
-      "description": "限制关（含编队中有多个助战）按游戏要求编队，本关忽略 Chaldea 编队与战斗配置，使用默认战斗逻辑；下一关恢复。关闭后遇到限制将停止。",
       "default_case": "Yes",
       "cases": [
         {"name": "Yes", "label": "开启", "pipeline_override": {"主线-配置": {"attach": {"auto_handle_restrictions": true}}}},
@@ -22,8 +21,8 @@
     },
     "主线-灵脉石不足时退出重进": {
       "type": "switch",
-      "label": "灵脉石不足时退出重进",
-      "description": "仅在确认战败且灵脉石库存为0或无法使用时，撤退回当前主线并重新挑战。重进会再次消耗关卡AP，使用当前苹果设置；不使用令咒或圣晶石。",
+      "label": "战败后自动退出重进",
+      "description": "战败后直接撤退重进。若同时开启自动使用灵脉石，则优先续战，仅在确认灵脉石不足或无法使用时重进。重进会再次消耗 AP。",
       "default_case": "No",
       "cases": [
         {"name": "No", "label": "关闭", "pipeline_override": {"主线-配置": {"attach": {"retry_without_spirit_stone": false}}}},
@@ -62,18 +61,20 @@
       "type": "select",
       "label": "战斗方式",
       "default": "native",
+      "default_case": "native",
       "cases": [
         {
           "name": "native",
           "label": "原生自动战斗（推荐）",
           "option": [
+            "吃苹果",
+            "原生自动战斗是否使用茶壶",
             "主线-是否自动使用灵脉石",
             "主线-灵脉石不足时退出重进",
             "主线-自动处理编队限制",
-            "原生自动战斗是否使用茶壶",
             "原生自动战斗使用Chaldea队伍",
-            "原生自动战斗助战方式",
             "原生自动战斗羁绊满停止",
+            "原生自动战斗羁绊9停止",
             "原生自动战斗高级策略"
           ],
           "pipeline_override": {
@@ -86,8 +87,9 @@
         },
         {
           "name": "bbc",
-          "label": "BBC 单场战斗",
+          "label": "外置BBC战斗",
           "option": [
+            "吃苹果",
             "team_config",
             "apple_type",
             "support_order_mismatch",

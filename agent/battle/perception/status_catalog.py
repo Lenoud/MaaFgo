@@ -1,6 +1,6 @@
 """Reusable, screenshot-only search of the battle HUD ServantStatus catalog.
 
-The caller decides when a stable battle-main screenshot is available. This module
+The caller decides when a battle-main screenshot is ready for recognition. This module
 does not control a device, change a battle roster, or retain identities between
 frames. Reuse one recognizer to amortize static template/index preparation.
 
@@ -12,27 +12,34 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
+from types import MappingProxyType
 import math
 import time
 
 import cv2
 import numpy as np
 
+from custom.platform_waits import is_android
+from ..core.models import is_slot
 from ..data.servant_identity import servant_template_ids
-from .frontline import _status_roots
+from .frontline import STATUS_PORTRAIT_BOTTOM, _status_roots
 
 
 BASE_SIZE = (1280, 720)
 ANALYSIS_SCALE = 0.5
-STATUS_ROIS = tuple((28 + 318 * index, 427, 279, 88) for index in range(3))
-TEMPLATE_CROP = (16, 55, 240, 130)  # left, top, right, bottom in a 256x256 asset
+# 搜索带从助战角标下方开始，在状态图标上方结束。粗筛和精排使用同一段头像。
+STATUS_ROIS = tuple((28 + 318 * index, 427, 279, 68) for index in range(3))
+TEMPLATE_CROP = (16, 55, 240, STATUS_PORTRAIT_BOTTOM)
 TEMPLATE_SCALES = (1.1125, 1.125, 1.1375)
 FEATURE_SIZE = (20, 20)
 SEARCH_STRIDE = 4
 CANDIDATES_PER_SLOT = 24
 MIN_COARSE_SCORE = 0.50
 COARSE_BOUNDARY_MARGIN = 0.08
+_SHARED_CATALOG_LOCK = Lock()
 
 
 @dataclass(frozen=True)
@@ -90,24 +97,43 @@ class StatusCatalogRecognizer:
     ``roots`` contains ServantStatus directories whose numeric children contain
     256x256 RGBA PNG assets. Screenshots are uint8 BGR/BGRA arrays (or provide
     ``to_numpy()``), in landscape 16:9. Returned ROIs always use 1280x720 units.
+    Desktop callers using the default roots share one static index per process.
     The class deliberately does not change OpenCV/BLAS process-wide threading.
     """
 
     def __init__(self, roots=None, *, min_score=0.90, min_margin=0.05):
-        started = time.perf_counter()
         self.min_score = _threshold(min_score, "最低匹配分数")
         self.min_margin = _threshold(min_margin, "最低身份分差")
+        # The full catalog is large. Keep Android's existing per-call lifetime.
+        use_shared_index = roots is None and not is_android()
         if roots is None:
             roots = _status_roots()
         elif isinstance(roots, (str, Path)):
             roots = (roots,)
         self.roots = tuple(dict.fromkeys(Path(root).resolve() for root in roots))
-        if not self.roots:
+        if use_shared_index:
+            # lru_cache alone can compute the same key twice on concurrent misses.
+            with _SHARED_CATALOG_LOCK:
+                index = self._shared_index(self.roots)
+        else:
+            index = self._load_index(self.roots)
+        self._ids, self._templates, self._groups, stats = index
+        self.index_stats = dict(stats)
+
+    @classmethod
+    @lru_cache(maxsize=1)
+    def _shared_index(cls, roots):
+        return cls._load_index(roots)
+
+    @classmethod
+    def _load_index(cls, roots):
+        started = time.perf_counter()
+        if not roots:
             raise ValueError(
                 "没有找到 ServantStatus 资源，无法识别战斗头像。"
                 "请使用完整资源包，或通过 --status-root 指定 ServantStatus 目录后重试。"
             )
-        for root in self.roots:
+        for root in roots:
             if not root.is_dir():
                 raise ValueError(
                     f"ServantStatus 目录不存在：{root}，无法加载头像。"
@@ -118,7 +144,7 @@ class StatusCatalogRecognizer:
         seen = set()
         directory_ids = {}
         source_count = 0
-        for root in self.roots:
+        for root in roots:
             for path in sorted(root.glob("*/*.png")):
                 # This helper reads only the local catalog and applies explicit
                 # aliases before old duplicate records. canonical_servant_id
@@ -134,14 +160,14 @@ class StatusCatalogRecognizer:
                 try:
                     image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_UNCHANGED)
                 except (OSError, cv2.error) as exc:
-                    raise self._bad_template(path) from exc
+                    raise cls._bad_template(path) from exc
                 if image is None or image.shape != (256, 256, 4):
-                    raise self._bad_template(path)
+                    raise cls._bad_template(path)
                 left, top, right, bottom = TEMPLATE_CROP
                 crop = image[top:bottom, left:right]
                 mask = np.where(crop[:, :, 3] >= 128, 255, 0).astype(np.uint8)
                 if cv2.countNonZero(mask) < 100:
-                    raise self._bad_template(path)
+                    raise cls._bad_template(path)
                 name = f"{path.parent.name}/{path.name}"
                 for scale in TEMPLATE_SCALES:
                     size = (round(crop.shape[1] * scale * ANALYSIS_SCALE),
@@ -156,21 +182,22 @@ class StatusCatalogRecognizer:
                 "请检查 --status-root 是否直接指向 ServantStatus，"
                 "并补齐数字从者目录下的 256×256 RGBA PNG 资源后重试。"
             )
-        self._ids = tuple(sorted(templates))
-        self._templates = {sid: tuple(templates[sid]) for sid in self._ids}
-        self._groups = self._build_index()
-        if not self._groups:
+        ids = tuple(sorted(templates))
+        prepared = MappingProxyType({sid: tuple(templates[sid]) for sid in ids})
+        groups = cls._build_index(ids, prepared)
+        if not groups:
             raise ValueError(
                 "头像模板没有可区分的图像特征，无法建立识别索引。"
                 "请检查 ServantStatus 资源是否损坏或被替换为空白图片后重试。"
             )
-        self.index_stats = {
-            "identity_count": len(self._ids),
+        stats = MappingProxyType({
+            "identity_count": len(ids),
             "template_count": source_count,
             "prepared_template_count": source_count * len(TEMPLATE_SCALES),
-            "index_group_count": len(self._groups),
+            "index_group_count": len(groups),
             "build_seconds": time.perf_counter() - started,
-        }
+        })
+        return ids, prepared, groups, stats
 
     @staticmethod
     def _bad_template(path):
@@ -179,10 +206,11 @@ class StatusCatalogRecognizer:
             "请将该文件恢复为原始 256×256 RGBA PNG 资源后重试。"
         )
 
-    def _build_index(self):
+    @staticmethod
+    def _build_index(ids, templates):
         groups = defaultdict(list)
-        for owner, sid in enumerate(self._ids):
-            for image, mask, _ in self._templates[sid]:
+        for owner, sid in enumerate(ids):
+            for image, mask, _ in templates[sid]:
                 values = _feature(image)
                 weights = cv2.resize(mask, FEATURE_SIZE, interpolation=cv2.INTER_NEAREST)
                 weights = np.repeat((weights.reshape(-1) > 0).astype(np.float32), 3)
@@ -227,13 +255,13 @@ class StatusCatalogRecognizer:
                           interpolation=cv2.INTER_AREA), (width, height)
 
     @staticmethod
-    def _regions(frame):
+    def _regions(frame, rois):
         return tuple(frame[round(y * ANALYSIS_SCALE):round((y + height) * ANALYSIS_SCALE),
                            round(x * ANALYSIS_SCALE):round((x + width) * ANALYSIS_SCALE)]
-                     for x, y, width, height in STATUS_ROIS)
+                     for x, y, width, height in rois)
 
     def _shortlists(self, regions):
-        scores = np.full((3, len(self._ids)), -1.0, np.float32)
+        scores = np.full((len(regions), len(self._ids)), -1.0, np.float32)
         for (height, width), owners, centered, weights, counts in self._groups:
             queries, slots = [], []
             for slot, region in enumerate(regions):
@@ -282,22 +310,35 @@ class StatusCatalogRecognizer:
             ranked.append((best_score, sid, best_name))
         return sorted(ranked, key=lambda row: (-row[0], row[1]))
 
-    def detect(self, image, *, full_audit=False):
+    def detect(self, image, *, full_audit=False, slots=None):
         """Return fresh per-slot identities; weak/ambiguous results stay unknown.
 
+        With ``slots``, only search the specified 1-based frontline positions.
+        Matches are returned in position order. None searches all three.
         ``full_audit`` is an explicit slow path that certifies the best and runner
         among all loaded identities. Fast mode never silently starts that scan.
         ``elapsed_seconds`` excludes construction of the reusable static index.
         """
         started = time.perf_counter()
+        if slots is None:
+            selected = range(1, len(STATUS_ROIS) + 1)
+        else:
+            try:
+                requested = tuple(slots)
+            except TypeError as exc:
+                raise ValueError("无法读取待识别的前排位置。请传入 1 至 3 的整数位置列表。") from exc
+            if any(not is_slot(slot, 1, len(STATUS_ROIS)) for slot in requested):
+                raise ValueError("待识别的前排位置无效。请使用 1 至 3 的整数位置。")
+            selected = sorted(set(requested))
+        rois = tuple(STATUS_ROIS[slot - 1] for slot in selected)
         frame, image_size = self._normalize(image)
-        regions = self._regions(frame)
+        regions = self._regions(frame, rois)
         coarse_started = time.perf_counter()
         pools = (tuple((self._ids, False) for _ in regions) if full_audit
                  else self._shortlists(regions))
         coarse_seconds = 0.0 if full_audit else time.perf_counter() - coarse_started
         matches = []
-        for index, (region, (candidates, weak)) in enumerate(zip(regions, pools)):
+        for slot, roi, region, (candidates, weak) in zip(selected, rois, regions, pools):
             ranked = self._rank(region, candidates)
             best = ranked[0] if ranked else (0.0, None, "")
             runner = ranked[1] if len(ranked) > 1 else (0.0, None, "")
@@ -315,12 +356,12 @@ class StatusCatalogRecognizer:
             else:
                 reason = "identified"
             matches.append(StatusCatalogMatch(
-                slot=index + 1, servant_id=best[1] if reason == "identified" else None,
+                slot=slot, servant_id=best[1] if reason == "identified" else None,
                 best_candidate_id=best[1], best_score=float(best[0]),
                 runner_up_id=runner[1], runner_up_score=float(runner[0]), margin=margin,
                 margin_scope="catalog" if full_audit else "shortlist",
                 matched_template=best[2], reason=reason, candidate_count=len(candidates),
-                roi=STATUS_ROIS[index],
+                roi=roi,
             ))
         return StatusCatalogResult(tuple(matches), time.perf_counter() - started,
                                    coarse_seconds, bool(full_audit), image_size)

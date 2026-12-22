@@ -1,6 +1,7 @@
 """真实 MaaFramework 路由验证，使用内存画面，不连接设备或点击游戏。"""
 import copy
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import maa
+import cv2
 import numpy as np
 from maa.custom_action import CustomAction
 from maa.library import Library
@@ -31,7 +33,74 @@ class FallbackFrameworkTests(unittest.TestCase):
         Tasker.set_log_dir("")
         Tasker.set_stdout_level(LoggingLevelEnum.Off)
 
-    def test_fallback_crosses_nested_contexts_and_bypasses_both_formation_modes(self):
+    def test_refresh_waits_for_confirmation_to_disappear_and_button_to_return(self):
+        base = ROOT / "assets/resource/base"
+        pipeline = base / "pipeline/助战刷新.json"
+        yes_path = base / "image/battle/是.png"
+        skill_path = base / "image/support/技能显示切换.png"
+        loading = np.zeros((720, 1280, 3), dtype=np.uint8)
+        ready = loading.copy()
+        skill = cv2.imdecode(np.fromfile(skill_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        h, w = skill.shape[:2]
+        ready[103:103 + h, 817:817 + w] = skill
+        # Even a fully visible background button cannot bypass a detected confirmation.
+        modal = ready.copy()
+        yes = cv2.imdecode(np.fromfile(yes_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        h, w = yes.shape[:2]
+        modal[540:540 + h, 790:790 + w] = yes
+
+        class RefreshController(MemoryController):
+            def __init__(self, after_confirm):
+                super().__init__(ready)
+                self.after_confirm = iter(after_confirm)
+                self.clicks = []
+                self.observed = []
+
+            def click(self, x, y):
+                self.clicks.append((x, y))
+                if len(self.clicks) == 1:
+                    self.image = modal
+                return True
+
+            def screencap(self):
+                if len(self.clicks) == 2:
+                    self.image = next(self.after_confirm, self.image)
+                    self.observed.append(self.image)
+                return super().screencap()
+
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp)
+            (bundle / "pipeline").mkdir()
+            shutil.copy2(pipeline, bundle / "pipeline")
+            for image_path in (yes_path, skill_path):
+                target = bundle / image_path.relative_to(base)
+                target.parent.mkdir(parents=True)
+                shutil.copy2(image_path, target)
+            for name, sequence, success in (
+                ("modal still open", (modal,), False),
+                ("button still absent", (loading,), False),
+                ("new list ready", (modal, loading, ready), True),
+            ):
+                with self.subTest(state=name):
+                    controller = RefreshController(sequence)
+                    resource = Resource()
+                    self.assertTrue(resource.post_bundle(bundle).wait().succeeded)
+                    self.assertTrue(controller.post_connection().wait().succeeded)
+                    tasker = Tasker()
+                    self.assertTrue(tasker.bind(resource, controller))
+                    nodes = json.loads(pipeline.read_text("utf-8"))
+                    timing = {"pre_delay": 0, "post_delay": 0, "rate_limit": 5, "timeout": 80}
+                    self.assertEqual(tasker.post_task("助战刷新", {
+                        node: timing for node in nodes
+                    }).wait().succeeded, success)
+                    self.assertEqual(len(controller.clicks), 2)
+                    self.assertTrue(all(
+                        actual is expected for actual, expected in zip(controller.observed, sequence)
+                    ))
+                    if success:
+                        self.assertEqual(len(controller.observed), len(sequence))
+
+    def test_fallback_skips_both_chaldea_modes_and_captures_actual_formation(self):
         self.addCleanup(sessions.stop_owner, "")
         source = json.loads((ROOT / "assets/resource/base/pipeline/进本流程.json").read_text("utf-8"))
         options = json.loads((ROOT / "assets/options/Chaldea导入手动输入.json").read_text("utf-8"))
@@ -49,6 +118,9 @@ class FallbackFrameworkTests(unittest.TestCase):
                         "进本-队伍确认", "进本-编队处理", "进本-助战兜底跳过编队",
                         "助战兜底-选择首个助战", "进本-选择助战",
                     )}
+                    # 专项编队分支由限制开关的组件测试覆盖。这里隔离普通助战路由。
+                    for name in ("进本-限制编队需补齐", "进本-限制编队直接开战", "进本-已标记限制编队"):
+                        nodes[name] = {"enabled": False}
                     formation = case["pipeline_override"]["进本-编队处理"]["next"][0]
                     nodes["进本-编队处理"].update(case["pipeline_override"]["进本-编队处理"])
                     for name in ("进本-队伍确认", "进本-选择助战"):
@@ -62,6 +134,7 @@ class FallbackFrameworkTests(unittest.TestCase):
                                  "不应进入首个助战原有后续", "进本-点击队伍确认", "编队身份-采集",
                                  "原生战斗-校验茶壶", "原生战斗-兜底校验茶壶"):
                         nodes[name] = {"action": {"type": "Custom", "param": {"custom_action": "record"}}}
+                    nodes["编队身份-采集"]["next"] = ["进本-实际点击队伍确认"]
                     if case["name"] == "自动":
                         nodes[formation]["next"] = ["执行羁绊补齐自动编队"]
                     nodes["进本-选择助战"]["action"] = {
@@ -98,14 +171,17 @@ class FallbackFrameworkTests(unittest.TestCase):
                     action = SupportAction()
                     for name, value in {
                         "_get_servant_map": servant_map if support_name == "Chaldea助战action" else {"test": {"images": ["test.png"]}},
-                        "_get_detector": Mock(detect=Mock(return_value=[(0, 0, 100, 100, .99)])),
+                        "_get_detector": Mock(detect=Mock(return_value=[(0, 180, 100, 280, .99)])),
                         "_init_scale": None, "_tap": None, "_swipe": None,
                         "_shot_base": object(), "_ref_shift": (0, 0),
                         "_match_servant": not active, "_match_ce": True,
-                        "_check_active_view": True, "_is_connecting": False,
+                        "_check_active_skills": True,
+                        "_match_level": True, "_match_np": True,
                         "_match_passive": True, "_match_bond": True,
+                        "_restore_active_skill_view": True,
                     }.items():
                         setattr(action, name, Mock(return_value=value))
+                    action._ensure_skill_view = Mock(side_effect=lambda *args: args[-1])
                     with tempfile.TemporaryDirectory() as temp:
                         folder = Path(temp, "pipeline")
                         folder.mkdir()
@@ -130,8 +206,12 @@ class FallbackFrameworkTests(unittest.TestCase):
                             else:
                                 fetch.assert_not_called()
                         self.assertEqual(controller.inputs, 0)
-                    expected = (["助战兜底-选择首个助战"] * 3 + ["进本-选择助战", "原生战斗-兜底校验茶壶", "进本-实际点击队伍确认"]
-                                if active else [formation] + (["执行羁绊补齐自动编队"] if case["name"] == "自动" else []))
+                    expected = (
+                        ["助战兜底-选择首个助战"] * 3 + [
+                            "进本-选择助战", "原生战斗-兜底校验茶壶", "编队身份-采集", "进本-实际点击队伍确认",
+                        ]
+                        if active else [formation] + (["执行羁绊补齐自动编队"] if case["name"] == "自动" else [])
+                    )
                     self.assertEqual(seen, expected)
         sessions.stop_owner("")
 

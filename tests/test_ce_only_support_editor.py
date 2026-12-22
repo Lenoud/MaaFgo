@@ -13,7 +13,9 @@ from unittest.mock import Mock, call, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'tests'), str(ROOT / 'agent'), str(ROOT / 'agent/custom')]
 from agent.battle_editor.server import create_server
+from agent.battle_editor.storage import BattleStorage
 from agent.battle_editor.validation import validate_battle
+from chaldea.bbc_formatter import chaldea_to_bbc
 from chaldea.support_criteria import build_support_criteria
 from formation_test_support import formation
 from test_support_fallback import Context
@@ -85,8 +87,8 @@ class CeOnlySupportCriteriaTests(unittest.TestCase):
         action = support_action.SupportAction()
         for name, value in {'_get_servant_map': {}, '_get_detector': NS(detect=Mock(return_value=[(0, 0, 100, 100, .99)])),
                             '_init_scale': None, '_tap': None, '_shot_base': object(), '_ref_shift': (0, 0),
-                            '_match_ce': True, '_match_servant': False, '_check_active_view': False,
-                            '_match_passive': False, '_is_connecting': False}.items():
+                            '_match_ce': True, '_match_servant': False, '_ensure_skill_view': None,
+                            '_match_passive': False}.items():
             setattr(action, name, Mock(return_value=value))
         with patch('support_action.fetch_share_data', return_value=(team(support), None, None)), \
                 patch('support_action.os.path.isfile', return_value=True), \
@@ -94,9 +96,9 @@ class CeOnlySupportCriteriaTests(unittest.TestCase):
             result = action.run(context, NS(node_name='Chaldea助战action', custom_action_param='{"source_mode":"chaldea"}'))
         self.assertTrue(result.success)
         action._match_servant.assert_not_called()
-        action._check_active_view.assert_not_called()
+        action._ensure_skill_view.assert_not_called()
         action._match_passive.assert_not_called()
-        action._match_ce.assert_called_once()
+        action._match_ce.assert_called()   # 两帧各判一次
         self.assertEqual(action._tap.call_args_list,
                          [call(context.tasker.controller, 50, 50)])
 
@@ -111,21 +113,30 @@ class CeOnlySupportValidationTests(unittest.TestCase):
             self.assertNotIn('missing_support', {issue['code'] for issue in report['issues']})
             self.assertEqual(data, before)
 
-    def test_unidentified_owned_npc_fixed_or_boolean_identity_is_rejected(self):
-        for kind in ('none', 'npc', 'fixed'):
-            for identity in ({}, {'svtId': None}, {'svtId': 0}):
-                self.assertTrue(errors(validate_battle(team({'supportType': kind, **identity}))))
+    def test_empty_roles_are_ignored_but_malformed_ids_are_rejected(self):
+        data = team()
+        data['team']['onFieldSvts'][2] = {'supportType': 'friend'}
+        data['team']['backupSvts'] = [
+            {'supportType': 'npc', 'svtId': None}, {'supportType': 'fixed', 'svtId': 0},
+            {},
+        ]
+        before = copy.deepcopy(data)
+        self.assertTrue(validate_battle(data)['valid'])
+        self.assertEqual(data, before)
         for value in (False, True, -1, '0'):
             self.assertTrue(errors(validate_battle(team({'supportType': 'friend', 'svtId': value}))))
 
-    def test_missing_filters_and_ignored_identity_requirements_are_explicit_warnings(self):
+    def test_stale_identity_requirements_do_not_fill_a_slot(self):
         data = team({'supportType': 'friend', 'lv': 90, 'tdLv': 5, 'skillLvs': [10] * 3,
                      'appendLvs': [0] * 5, 'future': {'keep': [None]}})
         report = validate_battle(data)
         self.assertTrue(report['valid'], report)
         codes = {issue['code'] for issue in report['issues'] if issue['severity'] == 'warning'}
-        self.assertIn('unrestricted_support', codes)
-        self.assertIn('unspecified_support_attributes', codes)
+        self.assertIn('missing_support', codes)
+        self.assertEqual(report['summary']['servants'], 1)
+        data['team']['onFieldSvts'][0]['equip1'] = {'id': 1}
+        self.assertIn('unspecified_support_attributes',
+                      {issue['code'] for issue in validate_battle(data)['issues']})
         zero = validate_battle(team({'supportType': 'friend', 'skillLvs': [0] * 3,
                                     'appendLvs': [0] * 5, 'equip1': {'id': 1}}))
         self.assertNotIn('unspecified_support_attributes', {issue['code'] for issue in zero['issues']})
@@ -161,6 +172,55 @@ class CeOnlySupportValidationTests(unittest.TestCase):
         self.assertIn('unspecified_support_actor', {issue['code'] for issue in errors(validate_battle(data))})
 
 
+class StarMapSupportTests(unittest.TestCase):
+    def test_saved_star_map_only_support_filters_candidates(self):
+        data = team({'supportType': 'friend', 'starMapLevel': 62, 'grandStarMapLevel': 0})
+        report = validate_battle(data)
+        self.assertTrue(report['valid'], report)
+        self.assertFalse({'missing_support', 'unrestricted_support', 'preserved_field'} &
+                         {issue['code'] for issue in report['issues']})
+
+        context = Context(enabled=False)
+        self.addCleanup(support_action.sessions.stop_owner, '')
+        action = support_action.SupportAction()
+        action._get_servant_map = Mock(return_value={})
+        action._get_detector = Mock(return_value=NS(detect=Mock(return_value=[
+            (0, 0, 100, 100, .99), (0, 100, 100, 200, .99), (0, 200, 100, 300, .99),
+        ])))
+        action._init_scale = Mock()
+        action._tap = Mock()
+        action._shot_base = Mock(return_value=object())
+        action._ref_shift = Mock(return_value=(0, 0))
+        with tempfile.TemporaryDirectory() as folder:
+            store = BattleStorage(folder)
+            saved = store.save_battle('星图助战.json', data, create=True)
+            self.assertEqual(store.read_battle(saved['name'])['data'], data)
+            context.attach.update(chaldea_enabled=True, chaldea_import_source=str(store.battle_dir / saved['name']))
+            # The first card has a low normal score, the second lacks a grand score.
+            with patch.object(support_action.SupportAction, '_read_fen',
+                              side_effect=lambda _image, _x, y: {0: (61, 16), 100: (62, None),
+                                                                200: (62, 0)}[y]) as scores, \
+                    patch('support_action.time.sleep'), patch('support_action.mfaalog.info'):
+                result = action.run(context, NS(node_name='Chaldea助战action',
+                                               custom_action_param='{"source_mode":"chaldea"}'))
+        self.assertTrue(result.success)
+        self.assertEqual(scores.call_count, 6)   # 三个条目 × 两帧各判一次
+        action._tap.assert_called_once_with(context.tasker.controller, 50, 250)
+
+    def test_invalid_star_map_levels_are_rejected_by_editor_and_import(self):
+        for value in (-1, 10000, True, 1.5, '16'):
+            with self.subTest(value=value):
+                data = team({'supportType': 'friend', 'grandStarMapLevel': value})
+                self.assertIn('invalid_star_map_level', {i['code'] for i in errors(validate_battle(data))})
+                with self.assertRaisesRegex(ValueError, '冠位星图等级'):
+                    build_support_criteria(data, {})
+
+    def test_bbc_cannot_discard_a_star_map_requirement(self):
+        data = team({'supportType': 'friend', 'grandStarMapLevel': 0})
+        with self.assertRaisesRegex(ValueError, '原生自动战斗'):
+            chaldea_to_bbc(data)
+
+
 class CeOnlySupportFormationTests(unittest.TestCase):
     def action(self):
         action = formation.AutoFormationFromChaldea.__new__(formation.AutoFormationFromChaldea)
@@ -182,6 +242,13 @@ class CeOnlySupportFormationTests(unittest.TestCase):
         action._get_servant_info.assert_called_once_with(100100)
         self.assertEqual(data, before)
 
+    def test_role_markers_on_empty_slots_do_not_affect_formation(self):
+        data = team({'supportType': 'friend', 'svtId': 100100})
+        data['team']['onFieldSvts'][2] = {'supportType': 'friend'}
+        data['team']['backupSvts'] = [{'supportType': 'friend', 'svtId': 0}] * 3
+        self.assertEqual([slot['kind'] for slot in self.action()._build_expected(data)],
+                         ['SUPPORT', 'LOCAL', 'EMPTY', 'EMPTY', 'EMPTY', 'EMPTY'])
+
     def test_specific_support_and_substitution_still_require_actual_identity(self):
         action = self.action();action.expected = action._build_expected(team({'supportType': 'friend', 'svtId': 100100}))
         actual = [{'kind': 'SUPPORT', 'svt_id': None}] + [{'kind': 'EMPTY', 'svt_id': None}] * 5
@@ -190,6 +257,37 @@ class CeOnlySupportFormationTests(unittest.TestCase):
         self.assertFalse(action._configure_support_target(actual, 0))
         action.expected = self.action()._build_expected(team())
         self.assertFalse(action._configure_support_target([{'kind': 'LOCAL', 'svt_id': 1}] * 6, 1))
+
+    def test_support_message_distinguishes_unconfirmed_identity_from_mismatch(self):
+        action = self.action()
+        action._get_servant_info.side_effect = {
+            504400: {"name": "陈宫"},
+            500800: {"name": "梅林"},
+        }.get
+        action.expected = [
+            {"kind": "LOCAL", "svt_id": 500800},
+            {"kind": "SUPPORT", "svt_id": 504400},
+        ]
+        actual = [
+            {"kind": "SUPPORT", "svt_id": None, "identity_score": 0.306,
+             "template": "f_5008300.png"},
+            {"kind": "EMPTY", "svt_id": None},
+        ]
+        with patch.object(formation.mfaalog, "diagnostic") as diagnostic:
+            self.assertFalse(action._configure_support_target(actual, 1))
+        message = action._fail.call_args.args[0]
+        self.assertIn("1号位有助战，但未能确认是哪位从者", message)
+        self.assertIn("方案要求2号位借用「陈宫」", message)
+        self.assertNotIn("梅林", message)
+        self.assertNotIn("0.306", message)
+        self.assertIn("0.306/0.62", diagnostic.call_args.args[0])
+        self.assertIn("f_5008300.png", diagnostic.call_args.args[0])
+
+        actual[0]["svt_id"] = 500800
+        self.assertFalse(action._configure_support_target(actual, 1))
+        message = action._fail.call_args.args[0]
+        self.assertIn("1号位助战识别为「梅林」，与方案不符", message)
+        self.assertIn("方案要求2号位借用「陈宫」", message)
 
     def stable_layout(self, expected, frames):
         action = self.action()

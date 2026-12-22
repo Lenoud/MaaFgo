@@ -19,6 +19,7 @@ from battle.runtime.runtime import AutoBattleRuntime, _ORDER_CHANGE_RETURN_TIMEO
 INITIAL = ('miner', 'flora', 'kuku', None, 'iori', 'tomoe')
 SWAPPED = ('iori', 'flora', 'kuku', None, 'miner', 'tomoe')
 ENTRY = '战斗_换人后等待主界面'
+ACCELERATED_ENTRY = '战斗_御主换人后等待主界面'
 RETURNED = '战斗_换人后主界面'
 
 
@@ -29,27 +30,34 @@ def action():
 
 
 class OrderChangeSettleTests(unittest.TestCase):
-    def runtime(self):
+    def runtime(self, *, menu_frames=None):
         runtime = AutoBattleRuntime.__new__(AutoBattleRuntime)
         runtime.roster_servant_ids = INITIAL
         runtime.decider = NS(plan=BattlePlan(turns=(TurnPlan(),)))
         runtime._turn_index = 0
         runtime.battle_policy = BattlePolicy(skill=SkillPolicy(use_master_skills=True))
+        runtime.controller = NS(cached_image=object())
         runtime.events = []
-        runtime._mark_action = Mock()
-        runtime._wait_until = Mock(return_value=True)
         runtime.executor = NS(
             cast_master_skill=Mock(side_effect=lambda *_: runtime.events.append(('master', runtime.roster_servant_ids)) or True),
             order_change=Mock(side_effect=lambda *_: runtime.events.append(('swap', runtime.roster_servant_ids)) or True),
             cast_servant_skill=Mock(side_effect=lambda *_: runtime.events.append(('skill', runtime.roster_servant_ids)) or True),
         )
-        runtime._execute_skill_cast = Mock(side_effect=lambda _label, cast, *_a, **_kw: cast())
         runtime.ctx = NS(
             tasker=NS(stopping=False),
             run_task=Mock(side_effect=lambda *_: runtime.events.append(('pipeline', runtime.roster_servant_ids)) or NS(status=NS(succeeded=True))),
             get_node_object=Mock(side_effect=AssertionError('must not read freeze configuration')),
             wait_freezes=Mock(return_value=False),  # 动态画面永不冻结，也应允许返回后继续。
         )
+        if menu_frames is None:
+            runtime._mark_action = Mock()
+            runtime._wait_until = Mock(return_value=True)
+            runtime._execute_skill_cast = Mock(side_effect=lambda _label, cast, *_a, **_kw: cast())
+        else:
+            runtime.controller.post_screencap = Mock()
+            runtime.controller.post_screencap.return_value.wait.return_value.get.side_effect = menu_frames
+            runtime._run_special_skill_pipeline = Mock(return_value=runtime._SKILL_NO_OVERLAY_BRANCH)
+            runtime.ctx.run_recognition = Mock(side_effect=lambda name, image: NS(hit=name == image))
         return runtime
 
     def assert_no_commit(self, runtime):
@@ -57,16 +65,80 @@ class OrderChangeSettleTests(unittest.TestCase):
         self.assertEqual(runtime._member_order, list(range(6)))
         runtime.executor.cast_servant_skill.assert_not_called()
 
+    @patch('battle.runtime.runtime.time.sleep')
+    def test_only_the_paired_master_skill_can_confirm_the_open_swap_menu(self, _sleep):
+        master, swap = action().skill_sequence[:2]
+        for frames in (['战斗_换人界面'], ['战斗_主界面', '战斗_换人界面']):
+            with self.subTest(frames=frames):
+                runtime = self.runtime(menu_frames=frames)
+                runtime.decider.plan = BattlePlan((TurnPlan(skill_sequence=(master, swap)),))
+                self.assertTrue(runtime._execute_skills(BattleAction(None, (), skill_sequence=(master, swap))))
+                self.assertEqual(runtime.controller.post_screencap.call_count, len(frames))
+                runtime.executor.order_change.assert_called_once_with(1, 5)
+                runtime.ctx.run_task.assert_called_once_with(ACCELERATED_ENTRY)
+                self.assertIsNone(runtime._scene_confirmation)
+                self.assertEqual(runtime.roster_servant_ids, SWAPPED)
+
+    @patch('battle.runtime.runtime.time.sleep')
+    def test_confirmed_menu_still_requires_the_planned_incoming_servant(self, _sleep):
+        runtime = self.runtime(menu_frames=['战斗_换人界面'])
+        roster = ('100100', '504500', '501900', None, '500800', None)
+        runtime.roster_servant_ids = roster
+        runtime._verified_frontline = True
+        runtime._confirm_planned_swap = Mock(return_value=False)
+        runtime.decider.plan = BattlePlan((TurnPlan(skill_sequence=action().skill_sequence),))
+
+        self.assertFalse(runtime._execute_skills(action()))
+        self.assertEqual(runtime.controller.post_screencap.call_count, 1)
+        runtime.executor.order_change.assert_called_once_with(1, 5)
+        runtime._confirm_planned_swap.assert_called_once_with(1, '500800')
+        self.assertEqual(runtime.roster_servant_ids, roster)
+        self.assertEqual(runtime._member_order, list(range(6)))
+        runtime.executor.cast_servant_skill.assert_not_called()
+
+    def test_standalone_swap_and_skipped_master_ignore_an_earlier_menu_confirmation(self):
+        master, swap = action().skill_sequence[:2]
+        for sequence in ((swap,), (master, swap)):
+            with self.subTest(sequence=sequence):
+                runtime = self.runtime()
+                runtime.decider.plan = None
+                runtime.battle_policy = BattlePolicy()
+                runtime._scene_confirmation = (Scene.ORDER_CHANGE, 1.0)
+                runtime._wait_until.return_value = False
+                self.assertFalse(runtime._execute_skills(BattleAction(None, (), skill_sequence=sequence)))
+                runtime._wait_until.assert_called_once()
+                runtime.executor.cast_master_skill.assert_not_called()
+                runtime.executor.order_change.assert_not_called()
+                self.assert_no_commit(runtime)
+
+    @patch('battle.runtime.runtime.time.sleep')
+    def test_stop_during_menu_confirmation_prevents_swap(self, _sleep):
+        runtime = self.runtime(menu_frames=['战斗_换人界面'])
+        # 测试通过 __new__ 构造。识别中停止时可能尚未进入换人步骤，先建立原始顺序。
+        runtime._ensure_member_tracking()
+
+        def recognize(name, image):
+            if name == image:
+                runtime.ctx.tasker.stopping = True
+            return NS(hit=name == image)
+
+        runtime.ctx.run_recognition.side_effect = recognize
+        self.assertFalse(runtime._execute_skills(action()))
+        runtime.executor.order_change.assert_not_called()
+        runtime.ctx.run_task.assert_not_called()
+        self.assert_no_commit(runtime)
+
     def test_main_return_updates_roster_then_casts_without_any_freeze_check(self):
         runtime = self.runtime()
         self.assertTrue(runtime._execute_skills(action()))
         self.assertEqual(runtime.events, [('master', INITIAL), ('swap', INITIAL),
                                          ('pipeline', INITIAL), ('skill', SWAPPED)])
-        runtime.ctx.run_task.assert_called_once_with(ENTRY)
+        runtime.ctx.run_task.assert_called_once_with(ACCELERATED_ENTRY)
         runtime.ctx.get_node_object.assert_not_called()
         runtime.ctx.wait_freezes.assert_not_called()
         self.assertEqual(runtime.roster_servant_ids, SWAPPED)
         self.assertEqual(runtime._member_order, [4, 1, 2, 3, 0, 5])
+        self.assertEqual(runtime._skill_frontline_observation, (None, runtime.controller.cached_image))
         # 只剩换人页轮询；主界面返回交给专用Pipeline。
         self.assertEqual(runtime._wait_until.call_count, 1)
 
@@ -107,6 +179,19 @@ class OrderChangeSettleTests(unittest.TestCase):
         self.assertFalse(runtime._execute_skills(action()))
         self.assert_no_commit(runtime)
         runtime.ctx.run_task.assert_not_called()
+
+    def test_slow_menu_close_still_allows_twenty_seconds_for_main_battle(self):
+        pipeline = json.loads((ROOT / 'assets/resource/base/pipeline/自动战斗_感知.json').read_text('utf-8'))
+        entry = pipeline[ACCELERATED_ENTRY]
+        acceleration = pipeline[entry['next'][0]]
+        self.assertEqual(entry['timeout'], 8000)
+        self.assertEqual(acceleration['post_delay'], 3000)
+        self.assertEqual(acceleration['timeout'], 20000)
+        self.assertEqual(acceleration['next'], [RETURNED])
+        runtime = self.runtime()
+        with patch('battle.runtime.runtime.time.monotonic', side_effect=[100, 100, 131.2]):
+            self.assertTrue(runtime._execute_skills(action()))
+        self.assertEqual(runtime.roster_servant_ids, SWAPPED)
 
     def test_shared_budget_exhaustion_blocks_pipeline_and_following_skill(self):
         runtime = self.runtime()

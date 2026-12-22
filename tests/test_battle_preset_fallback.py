@@ -11,10 +11,13 @@ sys.path[:0] = [str(ROOT / 'tests'), str(ROOT / 'agent'), str(ROOT / 'agent/cust
 from formation_test_support import battle_action as entry
 from battle.core.enums import CardColor as C, PrimitiveKind as K, Scene
 from battle.core.models import (ActorBinding, BattlePlan, BattleState, CommandCard,
-                               Confidence, NpCard, ServantSkillAction, ServantState,
+                               Confidence, DEFERRED_FORMATION_SLOT_REASON, FormationSlot,
+                               NpCard, ServantSkillAction, ServantState,
                                SkillState, TurnPlan)
 from battle.core.policy import StrategyProfile
-from battle.runtime.runtime import AutoBattleRuntime, BattleResult
+from battle.perception.frontline import FrontlineIdentity
+from battle.runtime.runtime import (AutoBattleRuntime, BattleResult, STARTUP_FRONTLINE_PLAN_MISMATCH,
+                                    STARTUP_FRONTLINE_UNCONFIRMED)
 
 
 def context(flag=True):
@@ -26,16 +29,20 @@ def context(flag=True):
 class PresetFallbackHandoffTests(unittest.TestCase):
     def invoke(self, *, reason='skill_execution_failed', ok=False, enabled=True,
                preset=True, stopping=False, recovered=True, used=3, maximum=40,
-               pending=False, resumed=None):
+               pending=False, resumed=None, deferred=False):
         ctx = context()
         ctx.tasker.stopping = stopping
         old = NS(candidate_servant_ids=('504500', '1000200'),
                  roster_servant_ids=('1000200', None, '4000100', None, None, None),
                  _initial_servant_ids=('304800', '1000200', '4000100', '504500', None, None),
                  _selection_in_flight=pending)
+        if deferred:
+            old.initial_formation = NS(slots=(FormationSlot(
+                5, "unknown", is_support=False, reason=DEFERRED_FORMATION_SLOT_REASON),))
         original = BattleResult(ok, reason, used)
         with patch.object(entry, 'recover_for_default_battle', return_value=recovered) as recover, \
              patch.object(entry, 'AutoBattleRuntime') as factory:
+            factory.return_value.candidate_servant_ids = (None,) * 6
             factory.return_value.run.return_value = resumed or BattleResult.success(2)
             result = entry._continue_without_preset(
                 ctx, ctx.tasker.controller, old, original, StrategyProfile(max_turns=maximum),
@@ -62,6 +69,44 @@ class PresetFallbackHandoffTests(unittest.TestCase):
         self.assertEqual(set(factory.return_value.candidate_servant_ids),
                          {'304800', '1000200', '4000100', '504500'})
 
+    def test_deferred_reserve_does_not_limit_fallback_frontline_candidates(self):
+        result, _original, factory, recover, old, _ctx = self.invoke(deferred=True)
+        self.assertEqual(result, BattleResult.success(5))
+        self.assertEqual(factory.return_value.candidate_servant_ids, (None,) * 6)
+        recover.assert_called_once_with(old)
+
+    def test_default_uses_frontline_from_a_fresh_battle_frame(self):
+        ctx = context()
+        frame = object()
+        controller = Mock()
+        controller.post_screencap.return_value.wait.return_value.get.return_value = frame
+        ctx.run_recognition = lambda node, _: NS(hit=node == '战斗_主界面', best_result=NS(score=.99))
+        planned = ('504500', '505300', '504400')
+        current = ('504400', '505300', '504500')
+        old = NS(roster_servant_ids=planned + (None,) * 3, _selection_in_flight=False)
+        portraits = Mock()
+        portraits.detect.return_value = tuple(
+            FrontlineIdentity(slot, sid, Confidence(.99)) for slot, sid in enumerate(current, 1)
+        )
+
+        def run_default(runtime):
+            self.assertEqual(runtime.roster_servant_ids, (None,) * 6)
+            state = runtime._observe(settle_main=True)
+            self.assertEqual(tuple(servant.servant_id for servant in state.servants), current)
+            self.assertEqual(runtime.roster_servant_ids[:3], current)
+            return BattleResult.success(1)
+
+        with patch.object(entry, 'recover_for_default_battle', return_value=True), \
+             patch.object(AutoBattleRuntime, 'run', autospec=True, side_effect=run_default), \
+             patch('battle.perception.frontline.FrontlineServantRecognizer.from_context',
+                   return_value=portraits), patch('battle.runtime.runtime.time.sleep'):
+            result = entry._continue_without_preset(
+                ctx, controller, old, BattleResult.fail('skill_execution_failed', 0),
+                StrategyProfile(), enabled=True, preset_active=True,
+            )
+        self.assertEqual(result, BattleResult.success(1))
+        portraits.detect.assert_called_once_with(frame, tuple(sorted(planned)))
+
     def test_normal_tasks_default_only_and_stop_requests_never_clean_or_restart(self):
         for changes in ({'enabled': False}, {'preset': False}, {'stopping': True},
                         {'ok': True, 'reason': 'victory'}, {'ok': True, 'reason': 'defeat'}):
@@ -70,6 +115,24 @@ class PresetFallbackHandoffTests(unittest.TestCase):
                 self.assertIs(result, original)
                 factory.assert_not_called()
                 recover.assert_not_called()
+
+    def test_startup_mismatch_passes_only_the_observed_frontline_to_default_battle(self):
+        result, _original, factory, recover, *_ = self.invoke(reason=STARTUP_FRONTLINE_PLAN_MISMATCH, used=0)
+        self.assertEqual(result, BattleResult.success(2))
+        recover.assert_not_called()
+        self.assertIsNone(factory.call_args.args[2].plan)
+        self.assertEqual(factory.return_value.candidate_servant_ids, ("1000200", "4000100"))
+
+    def test_unconfirmed_startup_uses_positional_default_without_restarting_the_scan(self):
+        result, _original, factory, recover, old, _ctx = self.invoke(
+            reason=STARTUP_FRONTLINE_UNCONFIRMED, used=0,
+        )
+        self.assertEqual(result, BattleResult.success(2))
+        recover.assert_not_called()
+        self.assertIsNone(factory.call_args.args[2].plan)
+        factory.return_value.enable_frontline_position_fallback.assert_called_once_with(
+            old.roster_servant_ids[:3],
+        )
 
     def test_only_preset_execution_errors_are_recoverable(self):
         for reason in ('skill_execution_failed', 'card_actor_identity_mismatch',

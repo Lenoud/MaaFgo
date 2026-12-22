@@ -1,9 +1,10 @@
 import {projectServantForm} from './servantForms';
-import {members,servantFor,skillAt,turnsOf,isSwap,hasServantIdentity,isUnspecifiedSupport} from './model';
+import {servantFor,skillAt,turnsOf,isSwap,hasServantIdentity,isUnspecifiedSupport} from './model';
 import type {Catalog,Entry,Json,Mystic,Servant} from './model';
-import {advanceActionRoster,isRetire,resolveActionActor} from './actionRoster';
-import {isAutoAttackCard} from './attackCards';
+import {advanceActionRoster,initialActionRoster,isRetire,resolveActionActor} from './actionRoster';
+import {isAnyServantAttackCard,isAutoAttackCard} from './attackCards';
 import {specialSkillChoiceFor,specialSkillChoiceNP} from './specialSkillChoices';
+import {hasSupportStarMapRequirement} from './supportStarMap';
 
 /** Display-only cooldown information. This module never edits BattleShareData. */
 export interface CooldownBounds {
@@ -78,7 +79,7 @@ export function npAt(member:Json|undefined|null,servant:Servant|undefined):Json|
 
 /** Planned NP state immediately before this attack; never changes the saved tdId. */
 export function npAtAction(data:Json,catalog:Catalog,actionIndex:number,slot:number,card?:Json):Json|undefined {
-  if(!Number.isInteger(slot)||slot<0||slot>2||data.actions?.[actionIndex]?.type!=='attack')return undefined;
+  if(isAnyServantAttackCard(card)||!Number.isInteger(slot)||slot<0||slot>2||data.actions?.[actionIndex]?.type!=='attack')return undefined;
   const turnIndex=turnsOf(data).findIndex(turn=>turn.entries.some(entry=>entry.index===actionIndex));
   if(turnIndex<0)return undefined;
   const preview=previewTurn(data,catalog,turnIndex);
@@ -124,7 +125,7 @@ function applySkillNPChange(actor:PreviewMember,entry:Entry,catalog:Catalog) {
 function advanceNPState(roster:PreviewMember[],attack:Json) {
   const used=new Set<string>();
   for(const card of (Array.isArray(attack.attacks)?attack.attacks:[]).slice(0,3)){
-    if(isAutoAttackCard(card)||card?.isTD!==true)continue;
+    if(isAutoAttackCard(card)||isAnyServantAttackCard(card)||card?.isTD!==true)continue;
     const resolved=resolveActionActor(roster,card),actor=resolved.actor as PreviewMember|undefined;
     if(resolved.issue||!actor||actor.retired||used.has(actor.key))continue;
     used.add(actor.key);
@@ -172,7 +173,7 @@ function decrease(skills:PreviewSkill[]) {
 export function previewTurn(data:Json,catalog:Catalog,turnIndex:number):BattlePreview {
   const turns=turnsOf(data,catalog);
   const selected=Math.max(0,Math.min(Math.max(0,turns.length-1),Number.isInteger(turnIndex)?turnIndex:0));
-  const roster:PreviewMember[]=members(data).map((member,initialSlot)=>{
+  const roster:PreviewMember[]=initialActionRoster(data).map(({member,initialSlot})=>{
     const actorPresent=hasServantIdentity(member),servant=actorPresent?servantFor(catalog,member?.svtId,member):undefined;
     return {key:`initial:${initialSlot}`,initialSlot,slot:initialSlot,member,servant,np:npAt(member,servant),retired:false,
       skills:[0,1,2].map(index=>initialSkill(actorPresent?skillAt(member??undefined,servant,index):undefined,index,member?.skillLvs?.[index],actorPresent))};
@@ -206,7 +207,7 @@ export function previewTurn(data:Json,catalog:Catalog,turnIndex:number):BattlePr
       if(binding?.issue){warnings.push({...binding.issue,actionIndex:entry.index});continue;}
       const actor=!isMaster&&Number.isInteger(action.svt)&&action.svt>=0&&action.svt<3?roster[action.svt]:undefined;
       const state=isMaster?master.skills[skillIndex]:hasServantIdentity(actor?.member)?actor?.skills[skillIndex]:undefined;
-      if(!state){warnings.push({code:'missing-actor',actionIndex:entry.index,message:isUnspecifiedSupport(actor?.member)?'该技能引用仅要求礼装的助战，未指定从者，无法安排技能。':'该技能动作时点的从者槽位为空或未指定有效从者。'});continue;}
+      if(!state){warnings.push({code:'missing-actor',actionIndex:entry.index,message:isUnspecifiedSupport(actor?.member)?(hasSupportStarMapRequirement(actor?.member)?'该技能引用的助战未指定从者，无法安排技能。':'该技能引用仅要求礼装的助战，未指定从者，无法安排技能。'):'该技能动作时点的从者槽位为空或未指定有效从者。'});continue;}
       if(state.usedThisTurn)warnings.push({code:'repeat-skill',actionIndex:entry.index,message:'同一回合重复施法；需要实战存在相应减 CD 或再次使用机制。'});
       else if(!state.ready)warnings.push({code:'cooldown-skill',actionIndex:entry.index,message:'此动作超出基础 CD 预览；计划保留，需要实战减 CD 等机制。'});
       const level=isMaster?data.team?.mysticCode?.level:actor?.member?.skillLvs?.[skillIndex];
