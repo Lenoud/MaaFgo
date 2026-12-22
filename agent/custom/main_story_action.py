@@ -224,6 +224,12 @@ class StoryRunner:
             raise StoryStopped(f"流程失败：{name}")
         self.check_stop()
 
+    def map_widget(self, image):
+        # 终章「Ordeal Call」地球入口没有 UI隐藏 按钮，改认右下角的方向控件；
+        # 两个节点各自独立 ROI，命中任一即视为地图专属控件。
+        return bool(self.reco("主线-地图控件", image)
+                    or self.reco("主线-地图控件-终章地球", image))
+
     def panel(self, image):
         if self.reco("主线-副本列表信息", image):
             return True
@@ -231,7 +237,7 @@ class StoryRunner:
             return False
         # 奏章Ⅲ地图上的返回按钮和右侧 NEXT 也会同时出现。
         # 先排除地图专属控件，再按关卡列表处理右侧 NEXT。
-        if self.reco("主线-地图控件", image):
+        if self.map_widget(image):
             return False
         if self.reco("主线-列表NEXT", image):
             return True
@@ -240,7 +246,7 @@ class StoryRunner:
                     and self.reco("主线-地图任务图标", image))
 
     def on_map(self, image):
-        return bool(self.reco("主线-地图菜单", image) and self.reco("主线-地图控件", image))
+        return bool(self.reco("主线-地图菜单", image) and self.map_widget(image))
 
     def battle_ready(self, image):
         self.check_formation_restriction(image)
