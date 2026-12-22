@@ -10,8 +10,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "agent"), str(ROOT / "agent/custom")]
 
+import ap_action
 from ap_action import (APPLE_LABELS, ReplenishApPriority, apple_kind_from_text,
-                       choose_priority_apple, parse_apple_amount)
+                       choose_priority_apple, parse_apple_amount, refill_limits)
 
 
 class ParserTests(unittest.TestCase):
@@ -92,6 +93,88 @@ class ActionTests(unittest.TestCase):
         self.assertTrue(result.success)
         self.assertEqual(context.tasks, ["全局-体力不足"])
         self.assertEqual(len(context.actions), 1)
+
+
+class _LimitedContext(_FakeContext):
+    """在原假上下文上加入多种可用果实、节点 attach 和任务编号。"""
+
+    def __init__(self, available, attach, job_id=1, amount=2):
+        super().__init__(None)
+        self.kinds, self.attach, self.job_id, self.amount = list(available), attach, job_id, amount
+        self.chosen = None
+
+    def get_node_data(self, name):
+        return {"attach": self.attach} if name == "全局-吃体力按优先级" else None
+
+    def get_task_job(self):
+        return NS(job_id=self.job_id)
+
+    def run_action(self, name, box, pipeline_override=None):
+        if name == "全局-吃体力按优先级点击" and self.phase == "options":
+            self.chosen = next(kind for kind, label in APPLE_LABELS.items() if box == [1, 2, 3, 4] and kind in self.kinds and kind == self._last)
+        return super().run_action(name, box, pipeline_override)
+
+    def run_recognition(self, name, image, pipeline_override=None):
+        param = pipeline_override[name]["recognition"]["param"]
+        expected = param["expected"][0]
+        for kind, label in APPLE_LABELS.items():
+            if label not in expected or kind not in self.kinds:
+                continue
+            if self.phase == "options":
+                self._last = kind
+                return NS(hit=True, box=[1, 2, 3, 4], best_result=NS(text=label, box=[1, 2, 3, 4]))
+            if kind == self.chosen and param["roi"][1] == 116:
+                return NS(hit=True, box=[5, 6, 7, 8], best_result=NS(text=label, box=[5, 6, 7, 8]))
+            if kind == self.chosen and param["roi"][1] == 346:
+                return NS(hit=True, box=[9, 10, 11, 12],
+                          best_result=NS(text=f"{label}的消耗数：{self.amount}个", box=[9, 10, 11, 12]))
+        if self.phase == "confirm" and re.search(r"决定", expected):
+            return NS(hit=True, box=[13, 14, 15, 16], best_result=NS(text="决定", box=[13, 14, 15, 16]))
+        return NS(hit=False, best_result=None)
+
+
+def _run(context):
+    return ReplenishApPriority().run(context, NS(node_name="全局-吃体力按优先级"))
+
+
+@patch("ap_action.time.sleep", return_value=None)
+class RefillLimitTests(unittest.TestCase):
+    def setUp(self):
+        ap_action._USAGE.clear()
+
+    def test_limits_parse_and_reject_bad_values(self, _sleep):
+        self.assertEqual(refill_limits({}), (None, {}))
+        self.assertEqual(refill_limits({"max_refills": 3, "max_items": {"gold": 1}}), (3, {"gold": 1}))
+        for bad in ({"max_refills": -1}, {"max_refills": "3"}, {"max_items": {"stone": 1}},
+                    {"max_items": {"gold": 1.5}}, {"max_items": ["gold"]}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                refill_limits(bad)
+
+    def test_refill_count_limit_stops_before_touching_the_dialog(self, _sleep):
+        first = _LimitedContext(["copper"], {"max_refills": 1})
+        self.assertTrue(_run(first).success)
+        self.assertEqual(first.tasks, [])
+        second = _LimitedContext(["copper"], {"max_refills": 1})
+        self.assertTrue(_run(second).success)
+        self.assertEqual(second.tasks, ["全局-体力不足"])
+        self.assertEqual(second.actions, [])
+        other_task = _LimitedContext(["copper"], {"max_refills": 1}, job_id=2)
+        self.assertTrue(_run(other_task).success)
+        self.assertEqual(other_task.tasks, [])
+
+    def test_capped_fruit_is_skipped_in_favour_of_next_priority(self, _sleep):
+        context = _LimitedContext(["copper", "silver"], {"max_items": {"copper": 0}}, amount=1)
+        self.assertTrue(_run(context).success)
+        self.assertEqual(context.chosen, "silver")
+        self.assertEqual(ap_action._USAGE[1], {"refills": 1, "items": {"silver": 1}})
+
+    def test_amount_over_cap_never_clicks_decide(self, _sleep):
+        context = _LimitedContext(["gold"], {"max_items": {"gold": 1}}, amount=2)
+        self.assertTrue(_run(context).success)
+        self.assertEqual(context.tasks, ["全局-体力不足"])
+        self.assertEqual([name for name, *_ in context.actions],
+                         ["全局-吃体力选择铜", "全局-吃体力按优先级点击"])
+        self.assertEqual(ap_action._USAGE[1], {"refills": 0, "items": {}})
 
 
 if __name__ == "__main__":

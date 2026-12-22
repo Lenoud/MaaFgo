@@ -3,6 +3,11 @@
 动作只在交接仓库通过 ``--apples priority`` 显式选择时使用。它先复用已有的
 ``全局-吃体力选择铜`` 滑动动作把果实列表翻到末尾，再用 OCR 依次确认赤铜、
 青铜、白银、黄金果实。点击后在确认页重新核对果实名称、用量和“决定”按钮。
+
+数量上限（借鉴 FGA 的补给次数设置）：节点 ``全局-吃体力按优先级`` 的 attach 可写
+``max_refills``（本次任务最多补给几次）和 ``max_items``（各果实最多用几个，键为
+copper/bronze/silver/gold）。达到上限的果实跳过，改选下一种；全部受限或补给次数
+用完就停在行动力回复画面，确认页用量会超限时不点“决定”。不写则不限，保持原行为。
 """
 from __future__ import annotations
 
@@ -67,6 +72,43 @@ def parse_apple_amount(text: object) -> int | None:
     return amount if 1 <= amount <= 5 else None
 
 
+def refill_limits(attach: dict | None) -> tuple[int | None, dict[str, int]]:
+    """解析补给上限；格式错误抛 ValueError，避免静默放开限制。"""
+    attach = attach or {}
+    max_refills = attach.get("max_refills")
+    if max_refills is not None and (type(max_refills) is not int or max_refills < 0):
+        raise ValueError("max_refills 必须是不小于 0 的整数")
+    items = attach.get("max_items") or {}
+    if not isinstance(items, dict):
+        raise ValueError("max_items 必须是对象，例如 {\"gold\": 3}")
+    for kind, value in items.items():
+        if kind not in APPLE_LABELS:
+            raise ValueError(f"max_items 只支持 {', '.join(APPLE_LABELS)}，收到 {kind}")
+        if type(value) is not int or value < 0:
+            raise ValueError(f"max_items.{kind} 必须是不小于 0 的整数")
+    return max_refills, dict(items)
+
+
+# 按任务累计用量：每次 runner 启动是一个新任务，上限只约束本次任务。
+_USAGE: dict[object, dict] = {}
+
+
+def _task_usage(context) -> dict:
+    try:
+        key = context.get_task_job().job_id
+    except Exception:
+        key = "default"
+    return _USAGE.setdefault(key, {"refills": 0, "items": {}})
+
+
+def _attach_of(context, argv) -> dict:
+    node = getattr(argv, "node_name", "") or ""
+    getter = getattr(context, "get_node_data", None)
+    if not node or getter is None:
+        return {}
+    return (getter(node) or {}).get("attach") or {}
+
+
 def _best_text(result) -> str:
     best = getattr(result, "best_result", None)
     return normalize_ocr_text(getattr(best, "text", "")) if best else ""
@@ -110,6 +152,11 @@ class ReplenishApPriority(CustomAction):
 
     def run(self, context, argv):
         try:
+            max_refills, max_items = refill_limits(_attach_of(context, argv))
+            usage = _task_usage(context)
+            if max_refills is not None and usage["refills"] >= max_refills:
+                return _stop_for_no_apple(context, f"本次任务已补给 {usage['refills']} 次，达到上限 {max_refills} 次")
+
             # 该节点只执行已有的翻页动作，不执行它原本的 next，避免无条件点击铜果实。
             _run_action(context, "全局-吃体力选择铜", [0, 0, 0, 0])
             time.sleep(1)
@@ -117,12 +164,15 @@ class ReplenishApPriority(CustomAction):
 
             selected = None
             for kind, label in APPLE_PRIORITY:
+                cap = max_items.get(kind)
+                if cap is not None and usage["items"].get(kind, 0) >= cap:
+                    continue
                 result = _ocr(context, image, OPTION_ROI, label)
                 if result and apple_kind_from_text(_best_text(result)) == kind:
                     selected = (kind, label, result)
                     break
             if selected is None:
-                return _stop_for_no_apple(context, "没有确认到赤铜、青铜、白银或黄金果实")
+                return _stop_for_no_apple(context, "没有确认到可用的赤铜、青铜、白银或黄金果实（已排除达到上限的种类）")
 
             kind, label, choice = selected
             _run_action(context, CLICK_NODE, choice.box, click=True)
@@ -137,8 +187,17 @@ class ReplenishApPriority(CustomAction):
             if not item or apple_kind_from_text(_best_text(item)) != kind or not count or amount is None or not confirm:
                 raise RuntimeError("未确认果实名称、1～5个用量或决定按钮，已保留确认画面")
 
+            cap = max_items.get(kind)
+            used = usage["items"].get(kind, 0)
+            if cap is not None and used + amount > cap:
+                return _stop_for_no_apple(
+                    context, f"{label}本次需要 {amount} 个，已用 {used} 个，会超过上限 {cap} 个，未点击决定")
+
             _run_action(context, CLICK_NODE, confirm.box, click=True)
-            mfaalog.info(f"[AP补给] 已确认使用{label} {amount}个")
+            usage["refills"] += 1
+            usage["items"][kind] = used + amount
+            mfaalog.info(f"[AP补给] 已确认使用{label} {amount}个；本次任务累计补给 {usage['refills']} 次，"
+                         f"{label}共 {usage['items'][kind]} 个")
             return CustomAction.RunResult(success=True)
         except Exception as exc:
             mfaalog.error(f"[AP补给] {exc}")
