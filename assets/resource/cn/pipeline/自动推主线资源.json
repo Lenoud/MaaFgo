@@ -28,5 +28,21 @@
         "template": "main_story/story_start.png"
       }
     }
+  },
+  "主线-地图控件": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": "map/地图方向控件.png",
+        "threshold": 0.8,
+        "roi": [
+          1500,
+          550,
+          420,
+          400
+        ]
+      }
+    },
+    "doc": "国服终章地图实拍（2026-12-22）：右侧蓝色地图方向控件在旧 UI隐藏模板 ROI 中不命中；用方向控件确认地图，仅读取、不点击。"
   }
 }
