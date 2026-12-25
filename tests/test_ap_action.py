@@ -37,6 +37,16 @@ class ParserTests(unittest.TestCase):
         self.assertIsNone(parse_apple_amount("黄金果实的消耗数：6个"))
 
 
+    def test_silver_misread_is_still_silver(self):
+        self.assertEqual(apple_kind_from_text("自银果实"), "silver")
+        self.assertEqual(parse_apple_amount("自银果实的消耗数：1个"), 1)
+
+    def test_held_count(self):
+        self.assertEqual(ap_action.parse_held_count("142 个持有"), 142)
+        self.assertEqual(ap_action.parse_held_count("1,024个持有"), 1024)
+        self.assertIsNone(ap_action.parse_held_count("持有"))
+
+
 class _FakeContext:
     def __init__(self, available):
         self.available = available
@@ -175,6 +185,66 @@ class RefillLimitTests(unittest.TestCase):
         self.assertEqual([name for name, *_ in context.actions],
                          ["全局-吃体力选择铜", "全局-吃体力按优先级点击"])
         self.assertEqual(ap_action._USAGE[1], {"refills": 0, "items": {}})
+
+
+class _RowsContext(_FakeContext):
+    """按行返回果实名称、持有量和用量，复现 2026-12-25 赤铜只剩 1 个的画面。"""
+
+    ROWS = {"silver": 151, "bronze": 299, "copper": 446}
+
+    def __init__(self, stock):
+        super().__init__(None)
+        self.stock, self.chosen = stock, None
+
+    def get_task_job(self):
+        return NS(job_id=id(self))
+
+    def run_action(self, name, box, pipeline_override=None):
+        if name == "全局-吃体力按优先级点击" and self.phase == "options":
+            self.chosen = next(kind for kind, y in self.ROWS.items() if box[1] == y)
+        return super().run_action(name, box, pipeline_override)
+
+    def run_recognition(self, name, image, pipeline_override=None):
+        param = pipeline_override[name]["recognition"]["param"]
+        x, y, w, h = param["roi"]
+        texts = []
+        if self.phase == "options":
+            for kind, row in self.ROWS.items():
+                held, need = self.stock[kind]
+                texts += [([453, row, 119, 37], APPLE_LABELS[kind].replace("白", "自")),
+                          ([850, row, 119, 33], f"{held}个持有"),
+                          ([454, row + 66, 267, 28], f"消耗{need}个，回复行动力+40")]
+        else:
+            label = APPLE_LABELS[self.chosen]
+            texts = [([460, 130, 119, 37], label), ([480, 355, 300, 28], f"{label}的消耗数：1个"),
+                     ([800, 570, 60, 30], "决定")]
+        for box, text in texts:
+            inside = x <= box[0] and y <= box[1] and box[0] + box[2] <= x + w and box[1] + box[3] <= y + h
+            if inside and any(re.search(pattern, text) for pattern in param["expected"]):
+                return NS(hit=True, box=box, best_result=NS(text=text, box=box))
+        return NS(hit=False, best_result=None)
+
+
+@patch("ap_action.time.sleep", return_value=None)
+class ShortageTests(unittest.TestCase):
+    def pick(self, copper, bronze, silver):
+        context = _RowsContext({"copper": copper, "bronze": bronze, "silver": silver})
+        self.assertTrue(ReplenishApPriority().run(context, None).success)
+        return context
+
+    def test_enough_copper_is_still_first(self, _sleep):
+        self.assertEqual(self.pick((4, 4), (38, 1), (142, 1)).chosen, "copper")
+
+    def test_short_copper_falls_through_to_bronze(self, _sleep):
+        self.assertEqual(self.pick((1, 4), (38, 1), (142, 1)).chosen, "bronze")
+
+    def test_empty_bronze_falls_through_to_misread_silver(self, _sleep):
+        self.assertEqual(self.pick((1, 4), (0, 1), (142, 1)).chosen, "silver")
+
+    def test_all_short_stops_without_clicking(self, _sleep):
+        context = self.pick((1, 4), (0, 1), (0, 1))
+        self.assertIsNone(context.chosen)
+        self.assertEqual(context.tasks, ["全局-体力不足"])
 
 
 if __name__ == "__main__":

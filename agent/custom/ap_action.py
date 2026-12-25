@@ -8,6 +8,8 @@
 ``max_refills``（本次任务最多补给几次）和 ``max_items``（各果实最多用几个，键为
 copper/bronze/silver/gold）。达到上限的果实跳过，改选下一种；全部受限或补给次数
 用完就停在行动力回复画面，确认页用量会超限时不点“决定”。不写则不限，保持原行为。
+
+持有量少于本次用量的果实按钮会置灰，点了没有反应；读到这种情况就跳过，改选下一种。
 """
 from __future__ import annotations
 
@@ -30,7 +32,8 @@ APPLE_PRIORITY = (
 APPLE_LABELS = dict(APPLE_PRIORITY)
 
 # 这些坐标沿用已经在 replenish_copper 中实机使用过的确认区域。
-OPTION_ROI = [445, 425, 190, 128]
+# 翻到末尾后自上而下为白银、青铜、赤铜三行；OPTION_ROI 只取名称列。
+OPTION_ROI = [445, 130, 190, 425]
 CONFIRM_NAME_ROI = [448, 116, 190, 55]
 CONFIRM_COUNT_ROI = [470, 346, 360, 45]
 CONFIRM_BUTTON_ROI = [735, 550, 210, 65]
@@ -41,7 +44,8 @@ CLICK_NODE = "全局-吃体力按优先级点击"
 def normalize_ocr_text(value: object) -> str:
     """去掉 OCR 常见空白和全角差异，保留中文名称供精确匹配。"""
     text = unicodedata.normalize("NFKC", str(value or ""))
-    return re.sub(r"\s+", "", text)
+    # 国服实拍「白银果实」会被读成「自银果实」。
+    return re.sub(r"\s+", "", text).replace("自银果实", "白银果实")
 
 
 def apple_kind_from_text(text: object) -> str | None:
@@ -70,6 +74,12 @@ def parse_apple_amount(text: object) -> int | None:
         return None
     amount = int(match.group(1))
     return amount if 1 <= amount <= 5 else None
+
+
+def parse_held_count(text: object) -> int | None:
+    """解析果实列表右侧的“N个持有”；读不出返回 None。"""
+    match = re.search(r"([0-9]+)个持有", normalize_ocr_text(text).replace(",", ""))
+    return int(match.group(1)) if match else None
 
 
 def refill_limits(attach: dict | None) -> tuple[int | None, dict[str, int]]:
@@ -115,12 +125,27 @@ def _best_text(result) -> str:
 
 
 def _ocr(context, image, roi, expected: str, *, threshold: float = 0.85):
+    patterns = [expected]
+    if "白银" in expected:
+        patterns.append(expected.replace("白银", "自银"))
     result = context.run_recognition(OCR_NODE, image, pipeline_override={
         OCR_NODE: {"recognition": {"type": "OCR", "param": {
-            "roi": list(roi), "expected": [expected], "threshold": threshold,
+            "roi": list(roi), "expected": patterns, "threshold": threshold,
         }}}
     })
     return result if result and result.hit else None
+
+
+def _shortage(context, image, box) -> tuple[int, int] | None:
+    """按果实名称所在行读持有量和本次用量，不够时返回两者；读不全按可用处理。"""
+    y = box[1]
+    held = _ocr(context, image, [800, y - 8, 180, 52], r"[0-9,]+\s*个持有")
+    need = _ocr(context, image, [445, y + 54, 370, 46], r"消耗\s*[0-9]+\s*个")
+    held_count = parse_held_count(_best_text(held)) if held else None
+    need_count = parse_apple_amount(_best_text(need)) if need else None
+    if held_count is None or need_count is None or held_count >= need_count:
+        return None
+    return held_count, need_count
 
 
 def _run_action(context, name: str, box, *, click: bool = False):
@@ -169,10 +194,13 @@ class ReplenishApPriority(CustomAction):
                     continue
                 result = _ocr(context, image, OPTION_ROI, label)
                 if result and apple_kind_from_text(_best_text(result)) == kind:
+                    if short := _shortage(context, image, result.box):
+                        mfaalog.info(f"[AP补给] {label}只剩 {short[0]} 个，本次需要 {short[1]} 个，改用下一种果实")
+                        continue
                     selected = (kind, label, result)
                     break
             if selected is None:
-                return _stop_for_no_apple(context, "没有确认到可用的赤铜、青铜、白银或黄金果实（已排除达到上限的种类）")
+                return _stop_for_no_apple(context, "没有确认到可用的赤铜、青铜、白银或黄金果实（已排除数量不足和达到上限的种类）")
 
             kind, label, choice = selected
             _run_action(context, CLICK_NODE, choice.box, click=True)
