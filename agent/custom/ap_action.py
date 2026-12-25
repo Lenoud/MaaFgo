@@ -10,6 +10,8 @@ copper/bronze/silver/gold）。达到上限的果实跳过，改选下一种；�
 用完就停在行动力回复画面，确认页用量会超限时不点“决定”。不写则不限，保持原行为。
 
 持有量少于本次用量的果实按钮会置灰，点了没有反应；读到这种情况就跳过，改选下一种。
+置灰的数字可能读不出（国服实拍「0个持有」读成「①个持有」），所以点击后若确认页一直没有
+弹出、果实列表还在，也按不可用处理，改选下一种。
 """
 from __future__ import annotations
 
@@ -39,6 +41,7 @@ CONFIRM_COUNT_ROI = [470, 346, 360, 45]
 CONFIRM_BUTTON_ROI = [735, 550, 210, 65]
 OCR_NODE = "全局-吃体力按优先级OCR"
 CLICK_NODE = "全局-吃体力按优先级点击"
+CONFIRM_TRIES = 3  # 点击果实后最多等几次（每次约 1 秒）确认页
 
 
 def normalize_ocr_text(value: object) -> str:
@@ -148,6 +151,12 @@ def _shortage(context, image, box) -> tuple[int, int] | None:
     return held_count, need_count
 
 
+def _still_in_list(context, image, box) -> bool:
+    """点击后所选果实那一行的“消耗N个，回复行动力”还在，说明确认页没有弹出。"""
+    # 确认页写的是“某某果实的消耗数：N个”，不会命中；“消耗”偶尔被读成“肖耗”，所以不核对它。
+    return bool(_ocr(context, image, [445, box[1] + 54, 370, 46], r"[0-9]+\s*个.{0,2}回复行动"))
+
+
 def _run_action(context, name: str, box, *, click: bool = False):
     override = {}
     if click:
@@ -187,30 +196,32 @@ class ReplenishApPriority(CustomAction):
             time.sleep(1)
             image = _capture(context)
 
-            selected = None
             for kind, label in APPLE_PRIORITY:
                 cap = max_items.get(kind)
                 if cap is not None and usage["items"].get(kind, 0) >= cap:
                     continue
-                result = _ocr(context, image, OPTION_ROI, label)
-                if result and apple_kind_from_text(_best_text(result)) == kind:
-                    if short := _shortage(context, image, result.box):
-                        mfaalog.info(f"[AP补给] {label}只剩 {short[0]} 个，本次需要 {short[1]} 个，改用下一种果实")
-                        continue
-                    selected = (kind, label, result)
+                choice = _ocr(context, image, OPTION_ROI, label)
+                if not choice or apple_kind_from_text(_best_text(choice)) != kind:
+                    continue
+                if short := _shortage(context, image, choice.box):
+                    mfaalog.info(f"[AP补给] {label}只剩 {short[0]} 个，本次需要 {short[1]} 个，改用下一种果实")
+                    continue
+                _run_action(context, CLICK_NODE, choice.box, click=True)
+                for _ in range(CONFIRM_TRIES):
+                    time.sleep(1)
+                    image = _capture(context)
+                    confirm = _ocr(context, image, CONFIRM_BUTTON_ROI, r"^决定$", threshold=0.7)
+                    if confirm:
+                        break
+                if confirm or not _still_in_list(context, image, choice.box):
                     break
-            if selected is None:
+                mfaalog.info(f"[AP补给] 点击{label}后没有弹出确认页，按不可用处理，改用下一种果实")
+            else:
                 return _stop_for_no_apple(context, "没有确认到可用的赤铜、青铜、白银或黄金果实（已排除数量不足和达到上限的种类）")
-
-            kind, label, choice = selected
-            _run_action(context, CLICK_NODE, choice.box, click=True)
-            time.sleep(1)
-            image = _capture(context)
 
             item = _ocr(context, image, CONFIRM_NAME_ROI, label)
             count = _ocr(context, image, CONFIRM_COUNT_ROI,
                          rf"{label}.*?(?:消耗数|消耗|使用).*?[0-9]+\s*个")
-            confirm = _ocr(context, image, CONFIRM_BUTTON_ROI, r"^决定$", threshold=0.7)
             amount = parse_apple_amount(_best_text(count)) if count else None
             if not item or apple_kind_from_text(_best_text(item)) != kind or not count or amount is None or not confirm:
                 raise RuntimeError("未确认果实名称、1～5个用量或决定按钮，已保留确认画面")

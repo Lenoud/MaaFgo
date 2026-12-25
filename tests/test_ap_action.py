@@ -194,14 +194,19 @@ class _RowsContext(_FakeContext):
 
     def __init__(self, stock):
         super().__init__(None)
-        self.stock, self.chosen = stock, None
+        self.stock, self.chosen, self.clicked = stock, None, []
 
     def get_task_job(self):
         return NS(job_id=id(self))
 
     def run_action(self, name, box, pipeline_override=None):
         if name == "全局-吃体力按优先级点击" and self.phase == "options":
-            self.chosen = next(kind for kind, y in self.ROWS.items() if box[1] == y)
+            kind = next(kind for kind, y in self.ROWS.items() if box[1] == y)
+            self.clicked.append(kind)
+            held, need = self.stock[kind]
+            if not str(held).isdecimal() or int(held) < need:  # 置灰的按钮点了没有反应
+                return NS(success=True)
+            self.chosen = kind
         return super().run_action(name, box, pipeline_override)
 
     def run_recognition(self, name, image, pipeline_override=None):
@@ -240,6 +245,17 @@ class ShortageTests(unittest.TestCase):
 
     def test_empty_bronze_falls_through_to_misread_silver(self, _sleep):
         self.assertEqual(self.pick((1, 4), (0, 1), (142, 1)).chosen, "silver")
+
+    def test_unreadable_grey_bronze_is_skipped_after_a_dead_click(self, _sleep):
+        """2026-12-26 国服：青铜「0个持有」读成「①个持有」，点击没有反应。"""
+        context = self.pick((2, 4), ("①", 1), (142, 1))
+        self.assertEqual(context.clicked, ["bronze", "silver"])
+        self.assertEqual(context.chosen, "silver")
+
+    def test_all_dead_clicks_stop_without_confirming(self, _sleep):
+        context = self.pick((2, 4), ("①", 1), ("①", 1))
+        self.assertIsNone(context.chosen)
+        self.assertEqual(context.tasks, ["全局-体力不足"])
 
     def test_all_short_stops_without_clicking(self, _sleep):
         context = self.pick((1, 4), (0, 1), (0, 1))
