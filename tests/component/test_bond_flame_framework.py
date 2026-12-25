@@ -64,6 +64,10 @@ class Pages(MemoryController):
         self.presses.append((x, y))
         return True
 
+    def touch_move(self, contact, x, y, pressure):
+        # 按住详情用起止点相同的 Swipe，途中不得离开按下的位置。
+        return (x, y) == self.presses[-1]
+
     def touch_up(self, contact):
         i = len(self.presses) - 1
         if i >= len(self.route):
@@ -120,7 +124,6 @@ class FlameReplayTests(unittest.TestCase):
                                  "羁绊换人-详情左上关闭", "羁绊换人-等待下一次读数", "茶壶-识别编队页",
                                  "梦火-进入开放", "梦火-打开确认", "梦火-提交一次", "梦火-关闭成功提示",
                                  "梦火-回到详情", "梦火-等待演出")}
-        override["羁绊换人-确认页打开详情"]["action"] = {"type": "LongPress", "param": {"duration": 5}}
         override["flame_probe"] = {"on_error": [], "action": {"type": "Custom", "param": {
             "custom_action": "flame_probe"}}}
         try:

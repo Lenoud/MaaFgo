@@ -18,6 +18,7 @@ _OPEN = "羁绊补齐-打开从者详情"
 _CLOSE = "羁绊补齐-关闭从者详情"
 _LABEL = "羁绊换人-详情等级标签"
 _WAIT = "羁绊换人-等待下一次读数"
+_HOLD_MS = 1500
 
 
 def _step(context, name, error, override=None):
@@ -96,8 +97,10 @@ def _open(context, slot, *, confirm):
     x, y, w, h = SLOT_ROIS[slot - 1]
     target = [round(x + w / 2), round(y + h / 2), 1, 1]
     error = f"未能打开{slot}号位的从者详情，无法检查羁绊。请确认该位置是自有从者，且长按头像能打开详情后重试。"
+    # AdbShell 输入不支持 LongPress，MaaFramework 会改成单击并误开换人列表。
+    # 起止点相同的 Swipe 在各种输入方式下都等同按住。
     _step(context, _OPEN_CONFIRM if confirm else _OPEN, error,
-          {"action": {"type": "LongPress", "param": {"target": target}}})
+          {"action": {"type": "Swipe", "param": {"begin": target, "end": [target], "duration": [_HOLD_MS]}}})
 
 
 def _close(context, slot, *, confirm):

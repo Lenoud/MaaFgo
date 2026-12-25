@@ -59,6 +59,9 @@ class InspectionReplayTests(unittest.TestCase):
             def get_features(self):
                 return MaaControllerFeatureEnum.UseMouseDownAndUpInsteadOfClick
 
+            def touch_move(self, contact, x, y, pressure):
+                return (x, y) == inputs[-1]
+
             def touch_down(self, contact, x, y, pressure):
                 inputs.append((x, y))
                 return True
@@ -96,7 +99,6 @@ class InspectionReplayTests(unittest.TestCase):
         override = {name: {"pre_delay": 0, "post_delay": 0, "timeout": 1000, "rate_limit": 10}
                     for name in ("羁绊换人-等待队伍确认", "羁绊换人-确认页打开详情", "羁绊换人-详情返回确认页",
                                  "羁绊换人-详情左上关闭", "羁绊换人-等待下一次读数", "茶壶-识别编队页")}
-        override["羁绊换人-确认页打开详情"]["action"] = {"type": "LongPress", "param": {"duration": 5}}
         override["flame_detail_probe"] = {"on_error": [], "action": {"type": "Custom", "param": {
             "custom_action": "flame_detail_probe"}}}
         try:
@@ -120,6 +122,9 @@ class InspectionReplayTests(unittest.TestCase):
         class Pages(MemoryController):
             def get_features(self):
                 return MaaControllerFeatureEnum.UseMouseDownAndUpInsteadOfClick
+
+            def touch_move(self, contact, x, y, pressure):
+                return (x, y) == inputs[-1]
 
             def touch_down(self, contact, x, y, pressure):
                 inputs.append((x, y))
@@ -157,7 +162,6 @@ class InspectionReplayTests(unittest.TestCase):
         override = {name: {"pre_delay": 0, "post_delay": 0, "timeout": 1000, "rate_limit": 10}
                     for name in ("羁绊换人-等待编队编辑", "羁绊补齐-打开从者详情", "羁绊补齐-关闭从者详情",
                                  "羁绊换人-等待下一次读数", "自动编队-检测编辑决定")}
-        override["羁绊补齐-打开从者详情"]["action"] = {"type": "LongPress", "param": {"duration": 5}}
         override["inspect_probe"] = {"on_error": [], "action": {"type": "Custom", "param": {
             "custom_action": "inspect_probe"}}}
         try:

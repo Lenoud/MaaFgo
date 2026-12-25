@@ -33,8 +33,13 @@ class InspectionTests(unittest.TestCase):
         self.assertEqual(result, {6: (10, False), 1: (9, False), 2: (11, True)})
         opens = [call.kwargs["pipeline_override"][call.args[0]] for call in self.context.run_task.call_args_list
                  if call.args[0] == "羁绊补齐-打开从者详情"]
-        self.assertEqual([node["action"]["param"]["target"] for node in opens],
+        holds = [node["action"] for node in opens]
+        # AdbShell 会把 LongPress 降级为单击，必须用起止点相同的 Swipe 按住。
+        self.assertEqual({hold["type"] for hold in holds}, {"Swipe"})
+        self.assertEqual([hold["param"]["begin"] for hold in holds],
                          [[1149, 298, 1, 1], [134, 298, 1, 1], [334, 298, 1, 1]])
+        self.assertTrue(all(hold["param"]["end"] == [hold["param"]["begin"]] for hold in holds))
+        self.assertTrue(all(hold["param"]["duration"][0] >= 1000 for hold in holds))
         self.assertTrue(all(node["on_error"] == [] for node in opens))
         self.assertEqual(self.steps().count("羁绊换人-等待编队编辑"), 4)
         self.assertEqual(self.steps().count("羁绊补齐-关闭从者详情"), 3)
